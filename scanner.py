@@ -65,10 +65,9 @@ def scrape_catalogue(base_url):
     domain = "https://easyliveauction.com"
     
     resp = cffi_requests.get(base_url, impersonate="chrome124", timeout=25)
-    print(f"HTTP Status: {resp.status_code} | HTML Length: {len(resp.text)}")
     soup = BeautifulSoup(resp.text, "html.parser")
     
-    title_tag = soup.find(["h1", "h4"])
+    title_tag = soup.find(["h4", "h1"])
     auction_name = title_tag.get_text(strip=True) if title_tag else "Easy Live Auction"
     text = soup.get_text(" ", strip=True)
     
@@ -80,17 +79,18 @@ def scrape_catalogue(base_url):
     is_local = postcode.startswith(LOCAL_POSTCODE_PREFIXES) or any(k in (auction_name + " " + text).lower() for k in LOCAL_AUCTIONEERS)
     postage_cost = 0.0 if is_local else DEFAULT_POSTAGE_COST
     
-    page_links = [a.get_text(strip=True) for a in soup.select("ul.pagination li a, .pagination a") if a.get_text(strip=True).isdigit()]
-    max_pages = max([int(p) for p in page_links]) if page_links else 1
-    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Pages: {max_pages}")
+    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Postage: £{postage_cost}")
     
-    for page_num in range(1, max_pages + 1):
+    # Step through pages 1, 2, 3... automatically until no new lots are found
+    page_num = 1
+    while page_num <= 25:
         if page_num > 1:
             sep = "&" if "?" in base_url else "?"
             page_url = f"{base_url.rstrip('/')}/{sep}page={page_num}"
             resp = cffi_requests.get(page_url, impersonate="chrome124", timeout=25)
             soup = BeautifulSoup(resp.text, "html.parser")
             
+        new_on_this_page = 0
         for img in soup.find_all("img"):
             src = img.get("src", "") or img.get("data-src", "")
             alt = img.get("alt", "").strip()
@@ -99,6 +99,7 @@ def scrape_catalogue(base_url):
                 if lot_num in seen_lots:
                     continue
                 seen_lots.add(lot_num)
+                new_on_this_page += 1
                 if src.startswith("//"):
                     src = "https:" + src
                 elif src.startswith("/"):
@@ -113,6 +114,10 @@ def scrape_catalogue(base_url):
                     "buyers_premium": buyers_premium,
                     "postage_cost": postage_cost
                 })
+        if new_on_this_page == 0:
+            break
+        print(f"Page {page_num}: grabbed {new_on_this_page} lots (Total so far: {len(lots)})")
+        page_num += 1
         time.sleep(0.4)
     return lots
 
@@ -161,7 +166,7 @@ def scan_contact_sheet(sheet_img, batch_lots_dict):
     """
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[sheet_img, prompt],
             config=types.GenerateContentConfig(response_mime_type="application/json")
         )
@@ -208,7 +213,7 @@ if __name__ == "__main__":
     all_winners = []
     for url in urls:
         lots = scrape_catalogue(url)
-        print(f"Found {len(lots)} lots. Downloading thumbnails...")
+        print(f"Total lots collected: {len(lots)}. Downloading thumbnails...")
         with ThreadPoolExecutor(max_workers=15) as executor:
             downloaded = list(executor.map(download_thumb, lots))
         batch_size = 20
