@@ -17,7 +17,7 @@ from io import BytesIO
 # 1. YOUR SETTINGS & TARGET AUCTIONS
 # ==========================================
 AUCTION_URLS = [
-    "https://easyliveauction.com"
+    "https://www.easyliveauction.com/catalogue/5c77ea9d0d953e9daba3fd207ab0974b/0af8d24542e81eb9357e7ef448a6646f/antique-vintage-general-auction/?utm_source=chatgpt.com"
 ]
 
 MIN_NET_PROFIT = 30.00       # Minimum £30 net profit required
