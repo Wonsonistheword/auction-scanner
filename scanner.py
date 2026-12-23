@@ -6,6 +6,7 @@ import math
 import statistics
 import urllib.parse
 import pandas as pd
+from curl_cffi import requests as cffi_requests
 import requests
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor
@@ -14,59 +15,29 @@ from google.genai import types
 from PIL import Image, ImageDraw
 from io import BytesIO
 
-# ==========================================
-# 1. YOUR SETTINGS & TARGET AUCTIONS
-# ==========================================
-# Built cleanly with join() so the URL never breaks when copied:
-MORGAN_EVANS_TEST_URL = "/".join([
-    "https://www.easyliveauction.com",
-    "catalogue",
-    "5c77ea9d0d953e9daba3fd207ab0974b",
-    "0af8d24542e81eb9357e7ef448a6646f",
-    "antique-vintage-general-auction/"
-])
-
-TARGET_SOURCES = [
-    MORGAN_EVANS_TEST_URL
-]
-
-MIN_NET_PROFIT = 30.00       # Minimum £30 net profit required
-EBAY_FEE_RATE = 0.13         # ~13% eBay UK final value + payment fee
+MIN_NET_PROFIT = 30.00
+EBAY_FEE_RATE = 0.13
 LOCAL_POSTCODE_PREFIXES = ("CH", "LL", "WA", "CW", "SY", "L", "M", "ST", "SK")
-DEFAULT_POSTAGE_COST = 25.0  # Deducted if auction house requires courier/packing
+LOCAL_AUCTIONEERS = ("morgan evans", "north wales", "warrington", "whittaker", "south cheshire", "tower")
+DEFAULT_POSTAGE_COST = 25.0
 
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 ebay_price_cache = {}
 
-def discover_catalogues(sources):
-    """Automatically finds all live/upcoming catalogue URLs from your saved auctioneer pages."""
-    catalogue_urls = set()
-    for src in sources:
-        if "/catalogue/" in src:
-            catalogue_urls.add(src.split("?")[0].rstrip("/") + "/")
-            continue
-        try:
-            resp = requests.get(src, headers=HEADERS, timeout=20)
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for a in soup.find_all("a", href=re.compile(r"/catalogue/[a-zA-Z0-9]+/[a-zA-Z0-9]+/")):
-                href = a["href"].split("?")[0]
-                full_url = "https://www.easyliveauction.com" + href if href.startswith("/") else href
-                catalogue_urls.add(full_url.rstrip("/") + "/")
-        except Exception as e:
-            print(f"Could not check auctioneer page {src}: {e}")
-    return list(catalogue_urls)
+def load_target_urls():
+    if os.path.exists("auctions.txt"):
+        with open("auctions.txt", "r") as f:
+            return [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    return []
 
 def get_ebay_uk_sold_price(search_query):
-    """Cross-references actual eBay UK Sold/Completed listings for an identified item."""
     clean_query = search_query.strip().lower()
     if clean_query in ebay_price_cache:
         return ebay_price_cache[clean_query]
     try:
         encoded = urllib.parse.quote_plus(search_query)
-        ebay_base = "/".join(["https://ebay.co.uk", "sch", "i.html"])
-        url = f"{ebay_base}?_nkw={encoded}&LH_Sold=1&LH_Complete=1&_sop=13"
-        resp = requests.get(url, headers=HEADERS, timeout=10)
+        url = "https://ebay.co.uk" + "/sch/i.html?_nkw=" + encoded + "&LH_Sold=1&LH_Complete=1&_sop=13"
+        resp = cffi_requests.get(url, impersonate="chrome124", timeout=12)
         soup = BeautifulSoup(resp.text, "html.parser")
         prices = []
         for span in soup.select(".s-item__price"):
@@ -89,59 +60,66 @@ def get_ebay_uk_sold_price(search_query):
     ebay_price_cache[clean_query] = None
     return None
 
-def get_auction_metadata(soup):
-    """Extracts auction title, buyer's premium % and postcode."""
-    title_tag = soup.find(["h1", "h4"])
-    auction_name = title_tag.get_text(strip=True) if title_tag else "Morgan Evans & Co"
-    text = soup.get_text(" ", strip=True)
-    fee_matches = re.findall(r'(\d{2}(?:\.\d+)?)\s*%\s*inc\s*VAT', text, re.IGNORECASE)
-    buyers_premium = float(min(fee_matches)) / 100.0 if fee_matches else 0.276
-    postcode_match = re.search(r'\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b', text)
-    postcode = postcode_match.group(1) if postcode_match else "UNKNOWN"
-    is_local = postcode.startswith(LOCAL_POSTCODE_PREFIXES)
-    postage_cost = 0.0 if is_local else DEFAULT_POSTAGE_COST
-    return auction_name, buyers_premium, postcode, postage_cost
-
-def scrape_all_lots(base_url):
-    """Loops through all pages of an Easy Live Auction catalogue."""
-    first_page = requests.get(base_url, headers=HEADERS, timeout=20)
-    soup = BeautifulSoup(first_page.text, "html.parser")
-    auction_name, buyers_premium, postcode, postage_cost = get_auction_metadata(soup)
-    print(f"Auction: {auction_name} | Postcode: {postcode} | Premium: {buyers_premium*100:.1f}% | Postage: £{postage_cost}")
-    
-    page_links = [a.get_text(strip=True) for a in soup.select("ul.pagination li a") if a.get_text(strip=True).isdigit()]
-    max_pages = max([int(p) for p in page_links]) if page_links else 1
-    print(f"Total pages detected: {max_pages}")
-    
+def scrape_catalogue(base_url):
     lots = []
     seen_lots = set()
-    for page in range(1, max_pages + 1):
-        url = base_url.rstrip("/") + f"/?page={page}"
-        resp = requests.get(url, headers=HEADERS, timeout=20)
-        page_soup = BeautifulSoup(resp.text, "html.parser")
-        for img in page_soup.find_all("img", alt=re.compile(r"^Lot \d+", re.IGNORECASE)):
-            lot_num = img["alt"].strip()
-            if lot_num in seen_lots:
-                continue
-            seen_lots.add(lot_num)
-            img_url = img.get("src", "")
-            parent = img.find_parent("div")
-            link_tag = parent.find("a", href=True) if parent else None
-            lot_url = "https://www.easyliveauction.com" + link_tag["href"] if link_tag and link_tag["href"].startswith("/") else base_url
-            lots.append({
-                "auction_name": auction_name,
-                "lot_number": lot_num,
-                "image_url": img_url,
-                "lot_url": lot_url,
-                "buyers_premium": buyers_premium,
-                "postage_cost": postage_cost
-            })
-        time.sleep(0.3)
+    domain = "https://easyliveauction.com"
+    
+    resp = cffi_requests.get(base_url, impersonate="chrome124", timeout=25)
+    print(f"HTTP Status: {resp.status_code} | HTML Length: {len(resp.text)}")
+    soup = BeautifulSoup(resp.text, "html.parser")
+    
+    title_tag = soup.find(["h1", "h4"])
+    auction_name = title_tag.get_text(strip=True) if title_tag else "Easy Live Auction"
+    text = soup.get_text(" ", strip=True)
+    
+    fee_matches = re.findall(r'(\d{2}(?:\.\d+)?)\s*%\s*inc\s*VAT', text, re.IGNORECASE)
+    buyers_premium = float(min(fee_matches)) / 100.0 if fee_matches else 0.24
+    
+    postcode_match = re.search(r'\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b', text)
+    postcode = postcode_match.group(1) if postcode_match else "UNKNOWN"
+    is_local = postcode.startswith(LOCAL_POSTCODE_PREFIXES) or any(k in (auction_name + " " + text).lower() for k in LOCAL_AUCTIONEERS)
+    postage_cost = 0.0 if is_local else DEFAULT_POSTAGE_COST
+    
+    page_links = [a.get_text(strip=True) for a in soup.select("ul.pagination li a, .pagination a") if a.get_text(strip=True).isdigit()]
+    max_pages = max([int(p) for p in page_links]) if page_links else 1
+    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Pages: {max_pages}")
+    
+    for page_num in range(1, max_pages + 1):
+        if page_num > 1:
+            sep = "&" if "?" in base_url else "?"
+            page_url = f"{base_url.rstrip('/')}/{sep}page={page_num}"
+            resp = cffi_requests.get(page_url, impersonate="chrome124", timeout=25)
+            soup = BeautifulSoup(resp.text, "html.parser")
+            
+        for img in soup.find_all("img"):
+            src = img.get("src", "") or img.get("data-src", "")
+            alt = img.get("alt", "").strip()
+            if "images_lots" in src or re.match(r"^Lot\s+\d+", alt, re.IGNORECASE):
+                lot_num = alt if alt else f"Lot_{len(lots)+1}"
+                if lot_num in seen_lots:
+                    continue
+                seen_lots.add(lot_num)
+                if src.startswith("//"):
+                    src = "https:" + src
+                elif src.startswith("/"):
+                    src = domain + src
+                parent = img.find_parent("a", href=True) or (img.find_parent("div").find("a", href=True) if img.find_parent("div") else None)
+                lot_url = domain + parent["href"] if parent and parent["href"].startswith("/") else base_url
+                lots.append({
+                    "auction_name": auction_name[:50],
+                    "lot_number": lot_num,
+                    "image_url": src,
+                    "lot_url": lot_url,
+                    "buyers_premium": buyers_premium,
+                    "postage_cost": postage_cost
+                })
+        time.sleep(0.4)
     return lots
 
 def download_thumb(lot):
     try:
-        resp = requests.get(lot["image_url"], headers=HEADERS, timeout=10)
+        resp = cffi_requests.get(lot["image_url"], impersonate="chrome124", timeout=10)
         img = Image.open(BytesIO(resp.content)).convert("RGB")
         img.thumbnail((320, 320))
         return lot, img
@@ -226,12 +204,11 @@ def scan_contact_sheet(sheet_img, batch_lots_dict):
         return []
 
 if __name__ == "__main__":
-    active_catalogues = discover_catalogues(TARGET_SOURCES)
-    print(f"Discovered {len(active_catalogues)} active catalogues to scan.")
-    
+    urls = load_target_urls()
+    print(f"Loaded {len(urls)} URL(s) from auctions.txt")
     all_winners = []
-    for url in active_catalogues:
-        lots = scrape_all_lots(url)
+    for url in urls:
+        lots = scrape_catalogue(url)
         print(f"Found {len(lots)} lots. Downloading thumbnails...")
         with ThreadPoolExecutor(max_workers=15) as executor:
             downloaded = list(executor.map(download_thumb, lots))
