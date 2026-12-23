@@ -14,11 +14,14 @@ from google.genai import types
 from PIL import Image, ImageDraw
 from io import BytesIO
 
-MIN_NET_PROFIT = 20.00       # Shows lots with £20+ net profit (change to 30.00 anytime)
-EBAY_FEE_RATE = 0.13         # ~13% eBay UK final value + payment fee
+# ==========================================
+# YOUR EXACT SETTINGS (0% EBAY FEES, £30 MIN PROFIT)
+# ==========================================
+MIN_NET_PROFIT = 30.00       # Minimum £30 net profit required
+EBAY_FEE_RATE = 0.00         # 0% eBay UK private seller fees
 LOCAL_POSTCODE_PREFIXES = ("CH", "LL", "WA", "CW", "SY", "L", "M", "ST", "SK")
 LOCAL_AUCTIONEERS = ("morgan evans", "north wales", "warrington", "whittaker", "south cheshire", "tower")
-DEFAULT_POSTAGE_COST = 25.0
+DEFAULT_POSTAGE_COST = 25.0  # Deducted only if outside your local driving corridor
 
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 ebay_price_cache = {}
@@ -30,6 +33,7 @@ def load_target_urls():
     return []
 
 def get_ebay_uk_sold_price(search_query):
+    """Cross-references live eBay UK Sold/Completed listings."""
     clean_query = search_query.strip().lower()
     if clean_query in ebay_price_cache:
         return ebay_price_cache[clean_query]
@@ -60,14 +64,12 @@ def get_ebay_uk_sold_price(search_query):
     return None
 
 def scrape_catalogue(base_url):
+    """Scrapes all pages of the Easy Live Auction catalogue."""
     lots = []
     seen_lots = set()
     domain = "https://easyliveauction.com"
     
-    # Request 120 lots per page if supported, and harvest all pagination links
-    sep = "&" if "?" in base_url else "?"
-    start_url = f"{base_url.rstrip('/')}/{sep}PerPage=120"
-    resp = cffi_requests.get(start_url, impersonate="chrome124", timeout=25)
+    resp = cffi_requests.get(base_url, impersonate="chrome124", timeout=25)
     soup = BeautifulSoup(resp.text, "html.parser")
     
     title_tag = soup.find(["h4", "h1"])
@@ -82,26 +84,23 @@ def scrape_catalogue(base_url):
     is_local = postcode.startswith(LOCAL_POSTCODE_PREFIXES) or any(k in (auction_name + " " + text).lower() for k in LOCAL_AUCTIONEERS)
     postage_cost = 0.0 if is_local else DEFAULT_POSTAGE_COST
     
-    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Postage: £{postage_cost}")
+    # Find highest page number in pagination links
+    page_nums = [int(a.get_text(strip=True)) for a in soup.find_all("a") if a.get_text(strip=True).isdigit()]
+    max_pages = max([p for p in page_nums if p <= 50]) if page_nums else 10
+    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Scanning up to {max_pages} pages...")
     
-    # Collect all pagination URLs present on Page 1
-    page_urls = [start_url]
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if ("page=" in href or "/page-" in href) and a.get_text(strip=True).isdigit():
-            full_p = domain + href if href.startswith("/") else href
-            if full_p not in page_urls:
-                page_urls.append(full_p)
-                
-    print(f"Found {len(page_urls)} catalogue page link(s) to scan.")
-    
-    for idx, p_url in enumerate(page_urls, start=1):
-        if idx > 1:
-            resp = cffi_requests.get(p_url, impersonate="chrome124", timeout=25)
-            soup = BeautifulSoup(resp.text, "html.parser")
+    for page_num in range(1, max_pages + 1):
+        if page_num == 1:
+            page_soup = soup
+            current_url = base_url
+        else:
+            sep = "&" if "?" in base_url else "?"
+            current_url = f"{base_url.rstrip('/')}/{sep}page={page_num}"
+            resp = cffi_requests.get(current_url, impersonate="chrome124", timeout=25)
+            page_soup = BeautifulSoup(resp.text, "html.parser")
             
         new_count = 0
-        for img in soup.find_all("img"):
+        for img in page_soup.find_all("img"):
             src = img.get("src", "") or img.get("data-src", "")
             alt = img.get("alt", "").strip()
             if "images_lots" in src or re.match(r"^Lot\s+\d+", alt, re.IGNORECASE):
@@ -115,7 +114,7 @@ def scrape_catalogue(base_url):
                 elif src.startswith("/"):
                     src = domain + src
                 parent = img.find_parent("a", href=True) or (img.find_parent("div").find("a", href=True) if img.find_parent("div") else None)
-                lot_url = domain + parent["href"] if parent and parent["href"].startswith("/") else p_url
+                lot_url = domain + parent["href"] if parent and parent["href"].startswith("/") else current_url
                 lots.append({
                     "auction_name": auction_name[:50],
                     "lot_number": lot_num,
@@ -124,37 +123,41 @@ def scrape_catalogue(base_url):
                     "buyers_premium": buyers_premium,
                     "postage_cost": postage_cost
                 })
-        print(f"Page {idx}: grabbed {new_count} lots (Total: {len(lots)})")
-        time.sleep(0.4)
+        print(f"Page {page_num}: grabbed {new_count} lots (Total: {len(lots)})")
+        if new_count == 0 and page_num > 1:
+            break
+        time.sleep(0.3)
     return lots
 
 def download_thumb(lot):
+    """Downloads larger preview image so small games/cameras are clearly readable."""
     try:
         resp = cffi_requests.get(lot["image_url"], impersonate="chrome124", timeout=10)
         img = Image.open(BytesIO(resp.content)).convert("RGB")
-        img.thumbnail((320, 320))
+        img.thumbnail((500, 500))
         return lot, img
     except Exception:
         return lot, None
 
 def build_contact_sheet(batch):
-    cols, rows = 4, 5
-    cell_w, cell_h = 340, 360
+    """Stitches 9 high-res lot photos into a crisp 3x3 grid."""
+    cols, rows = 3, 3
+    cell_w, cell_h = 520, 540
     sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (255, 255, 255))
     draw = ImageDraw.Draw(sheet)
     for idx, (lot, img) in enumerate(batch):
         r, c = idx // cols, idx % cols
-        x, y = c * cell_w + 10, r * cell_h + 30
-        draw.rectangle([c * cell_w, r * cell_h, (c + 1) * cell_w, r * cell_h + 28], fill=(0, 0, 0))
-        draw.text((x, r * cell_h + 8), lot["lot_number"], fill=(255, 255, 0))
+        x, y = c * cell_w + 10, r * cell_h + 35
+        draw.rectangle([c * cell_w, r * cell_h, (c + 1) * cell_w, r * cell_h + 30], fill=(0, 0, 0))
+        draw.text((x, r * cell_h + 10), lot["lot_number"], fill=(255, 255, 0))
         if img:
             sheet.paste(img, (x, y))
     return sheet
 
 def call_gemini_with_retry(sheet_img, prompt):
-    """Retries automatically if Google's server is temporarily busy (503)."""
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
-    for attempt, model_name in enumerate(models_to_try, start=1):
+    """Retries automatically if Google's server is busy."""
+    models = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
+    for attempt, model_name in enumerate(models, start=1):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -163,25 +166,29 @@ def call_gemini_with_retry(sheet_img, prompt):
             )
             return json.loads(response.text)
         except Exception as e:
-            print(f"Attempt {attempt} ({model_name}) busy/error: {e}. Retrying in 6s...")
+            print(f"Attempt {attempt} ({model_name}) busy: {e}. Retrying in 6s...")
             time.sleep(6)
     return []
 
 def scan_contact_sheet(sheet_img, batch_lots_dict):
     prompt = """
-    You are an expert UK eBay reseller scanning a 20-lot auction contact sheet. Each square has a yellow label at the top (e.g., "Lot 12").
-    Inspect EVERY square carefully for SMALL, POSTABLE items with strong eBay UK resale value:
-    - PRIORITY TARGETS: Mechanical film cameras (Canon, Nikon, Olympus, Pentax, Minolta, Leica), digital cameras, camera lenses, retro consoles & handhelds (PSP, PS1, PS2, PS3, Nintendo DS, Game Boy, Wii, Xbox), video game cases/spines (especially PSP, PS2, Nintendo games buried in mixed boxes), Walkmans/iPods, smart tech, and quality branded small electronics.
-    - STRICTLY IGNORE / REJECT: Antiques, pottery, glass, furniture, paintings, heavy CRT TVs, old office printers/scanners, large stereo speakers, and heavy industrial equipment.
+    You are an aggressive UK eBay reseller hunter inspecting a 9-lot auction grid (each photo is labeled "Lot X" in yellow).
+    DO NOT skip potential opportunities—flag EVERY square that shows ANY of the following:
+    1. Mechanical film cameras (Canon, Nikon, Olympus, Pentax, Minolta, Zenith, Praktica, Leica) or digital cameras/lenses/camcorders.
+    2. Retro consoles, controllers, handhelds (PSP, PS1, PS2, PS3, DS, Game Boy, Wii, Xbox, Sega).
+    3. Video game cases/spines (especially PSP, PS2, PS1, Nintendo games buried inside mixed boxes or bags).
+    4. Mixed electrical boxes, tubs of cables/chargers/tech, Walkmans, iPods, headphones, or boxed gadgets.
+    
+    ONLY ignore pure antiques, pottery, glass, wooden furniture, paintings, heavy CRT TVs, and office printers.
+    Be generous in spotting mixed boxes—if a box looks like mixed electronics or games, flag it!
 
-    Return a JSON list of ONLY the lots in this grid that contain priority cameras, games, consoles, or postable tech. If none qualify, return [].
-    Format strictly as valid JSON:
+    Respond strictly as a JSON list of matching lots (or [] if none on this 9-lot sheet):
     [
       {
         "lot_number": "Lot 53",
-        "summary": "Four vintage mechanical/film cameras",
+        "summary": "Four vintage cameras",
         "items": [
-          {"name": "4x Vintage film cameras bundle", "ebay_query": "vintage film camera job lot", "ai_est_gbp": 65.0}
+          {"name": "4x Vintage cameras bundle", "ebay_query": "vintage film camera bundle", "ai_est_gbp": 65.0}
         ],
         "confidence": "High"
       }
@@ -205,9 +212,14 @@ def scan_contact_sheet(sheet_img, batch_lots_dict):
                 fallback = float(item.get("ai_est_gbp", 0))
                 total_ebay_sold += fallback
                 pricing_notes.append(f"{item['name']} (~£{fallback:.0f} est)")
-        net_after_ebay = total_ebay_sold * (1 - EBAY_FEE_RATE)
-        max_hammer_bid = (net_after_ebay - lot["postage_cost"] - MIN_NET_PROFIT) / (1 + lot["buyers_premium"])
-        if max_hammer_bid >= 5.0:
+                
+        # 0% eBay fees!
+        net_after_ebay = total_ebay_sold * (1.0 - EBAY_FEE_RATE)
+        max_hammer_bid = (net_after_ebay - lot["postage_cost"] - MIN_NET_PROFIT) / (1.0 + lot["buyers_premium"])
+        
+        print(f"  -> Spotted {lot_num}: {m.get('summary')} | Est eBay Sold: £{total_ebay_sold:.2f} | Max Bid: £{max_hammer_bid:.2f}")
+        
+        if max_hammer_bid >= 3.0:
             winners.append({
                 "Auction": lot["auction_name"],
                 "Lot": lot_num,
@@ -227,16 +239,16 @@ if __name__ == "__main__":
     all_winners = []
     for url in urls:
         lots = scrape_catalogue(url)
-        print(f"Total lots collected: {len(lots)}. Downloading thumbnails...")
+        print(f"Total lots collected: {len(lots)}. Downloading 500px images...")
         with ThreadPoolExecutor(max_workers=15) as executor:
             downloaded = list(executor.map(download_thumb, lots))
-        batch_size = 20
+        batch_size = 9
         total_sheets = math.ceil(len(downloaded) / batch_size)
         for i in range(0, len(downloaded), batch_size):
             batch = downloaded[i:i + batch_size]
             batch_dict = {lot["lot_number"]: lot for lot, _ in batch}
             sheet_img = build_contact_sheet(batch)
-            print(f"Scanning sheet {(i // batch_size) + 1}/{total_sheets}...")
+            print(f"Scanning grid {(i // batch_size) + 1}/{total_sheets}...")
             all_winners.extend(scan_contact_sheet(sheet_img, batch_dict))
             time.sleep(4.5)
             
