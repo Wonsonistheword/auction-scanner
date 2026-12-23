@@ -7,7 +7,6 @@ import statistics
 import urllib.parse
 import pandas as pd
 from curl_cffi import requests as cffi_requests
-import requests
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor
 from google import genai
