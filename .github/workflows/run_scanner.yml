@@ -1,0 +1,32 @@
+name: Run Auction Scanner
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 8 * * *'
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install required libraries
+        run: pip install requests beautifulsoup4 pandas pillow google-genai
+
+      - name: Run the scanner
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scanner.py
+
+      - name: Upload Shortlist Spreadsheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: auction-shortlist
+          path: shortlist.csv
