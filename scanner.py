@@ -17,7 +17,7 @@ from io import BytesIO
 # 1. YOUR SETTINGS & TARGET AUCTIONS
 # ==========================================
 AUCTION_URLS = [
-    "https://www.easyliveauction.com/catalogue/5c77ea9d0d953e9daba3fd207ab0974b/0af8d24542e81eb9357e7ef448a6646f/antique-vintage-general-auction/?utm_source=chatgpt.com"
+    "https://easyliveauction.com"
 ]
 
 MIN_NET_PROFIT = 30.00       # Minimum £30 net profit required
@@ -39,7 +39,7 @@ def get_ebay_uk_sold_price(search_query):
         
     try:
         encoded = urllib.parse.quote_plus(search_query)
-        url = f"https://ebay.co.uk{encoded}&LH_Sold=1&LH_Complete=1&_sop=13"
+        url = "https://ebay.co.uk" + encoded + "&LH_Sold=1&LH_Complete=1&_sop=13"
         resp = requests.get(url, headers=HEADERS, timeout=10)
         soup = BeautifulSoup(resp.text, "html.parser")
         
@@ -92,7 +92,7 @@ def scrape_all_lots(base_url):
     
     lots = []
     for page in range(1, max_pages + 1):
-        url = f"{base_url.rstrip('/')}/?page={page}"
+        url = base_url.rstrip("/") + f"/?page={page}"
         resp = requests.get(url, headers=HEADERS, timeout=20)
         page_soup = BeautifulSoup(resp.text, "html.parser")
         
