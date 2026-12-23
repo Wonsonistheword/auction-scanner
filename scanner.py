@@ -33,7 +33,7 @@ def load_target_urls():
     return []
 
 def get_ebay_uk_sold_price(search_query):
-    """Cross-references live eBay UK Sold/Completed listings."""
+    """Cross-references live eBay UK Sold/Completed listings for an individual item."""
     clean_query = search_query.strip().lower()
     if clean_query in ebay_price_cache:
         return ebay_price_cache[clean_query]
@@ -64,7 +64,7 @@ def get_ebay_uk_sold_price(search_query):
     return None
 
 def scrape_catalogue(base_url):
-    """Scrapes all pages of the Easy Live Auction catalogue."""
+    """Scrapes all pages of the Easy Live Auction catalogue and upgrades image URLs to full HD."""
     lots = []
     seen_lots = set()
     domain = "https://easyliveauction.com"
@@ -84,10 +84,9 @@ def scrape_catalogue(base_url):
     is_local = postcode.startswith(LOCAL_POSTCODE_PREFIXES) or any(k in (auction_name + " " + text).lower() for k in LOCAL_AUCTIONEERS)
     postage_cost = 0.0 if is_local else DEFAULT_POSTAGE_COST
     
-    # Find highest page number in pagination links
     page_nums = [int(a.get_text(strip=True)) for a in soup.find_all("a") if a.get_text(strip=True).isdigit()]
     max_pages = max([p for p in page_nums if p <= 50]) if page_nums else 10
-    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Scanning up to {max_pages} pages...")
+    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Pages: {max_pages}")
     
     for page_num in range(1, max_pages + 1):
         if page_num == 1:
@@ -113,12 +112,15 @@ def scrape_catalogue(base_url):
                     src = "https:" + src
                 elif src.startswith("/"):
                     src = domain + src
+                # Upgrade _PREVIEW.JPG to full-res .JPG
+                full_res_src = re.sub(r'_(PREVIEW|THUMB|LIVE)\.JPG$', '.JPG', src, flags=re.IGNORECASE)
                 parent = img.find_parent("a", href=True) or (img.find_parent("div").find("a", href=True) if img.find_parent("div") else None)
                 lot_url = domain + parent["href"] if parent and parent["href"].startswith("/") else current_url
                 lots.append({
                     "auction_name": auction_name[:50],
                     "lot_number": lot_num,
-                    "image_url": src,
+                    "thumb_url": src,
+                    "full_res_url": full_res_src,
                     "lot_url": lot_url,
                     "buyers_premium": buyers_premium,
                     "postage_cost": postage_cost
@@ -130,19 +132,28 @@ def scrape_catalogue(base_url):
     return lots
 
 def download_thumb(lot):
-    """Downloads larger preview image so small games/cameras are clearly readable."""
     try:
-        resp = cffi_requests.get(lot["image_url"], impersonate="chrome124", timeout=10)
+        resp = cffi_requests.get(lot["thumb_url"], impersonate="chrome124", timeout=10)
         img = Image.open(BytesIO(resp.content)).convert("RGB")
-        img.thumbnail((500, 500))
+        img.thumbnail((420, 420))
         return lot, img
     except Exception:
         return lot, None
 
+def download_full_res(lot):
+    """Fetches full-resolution original image for deep item-by-item analysis."""
+    for url in (lot["full_res_url"], lot["thumb_url"]):
+        try:
+            resp = cffi_requests.get(url, impersonate="chrome124", timeout=12)
+            if resp.status_code == 200 and len(resp.content) > 2000:
+                return Image.open(BytesIO(resp.content)).convert("RGB")
+        except Exception:
+            continue
+    return None
+
 def build_contact_sheet(batch):
-    """Stitches 9 high-res lot photos into a crisp 3x3 grid."""
     cols, rows = 3, 3
-    cell_w, cell_h = 520, 540
+    cell_w, cell_h = 440, 460
     sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (255, 255, 255))
     draw = ImageDraw.Draw(sheet)
     for idx, (lot, img) in enumerate(batch):
@@ -154,103 +165,137 @@ def build_contact_sheet(batch):
             sheet.paste(img, (x, y))
     return sheet
 
-def call_gemini_with_retry(sheet_img, prompt):
-    """Retries automatically if Google's server is busy."""
+def call_gemini_json(contents_list):
     models = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
     for attempt, model_name in enumerate(models, start=1):
         try:
             response = client.models.generate_content(
                 model=model_name,
-                contents=[sheet_img, prompt],
+                contents=contents_list,
                 config=types.GenerateContentConfig(response_mime_type="application/json")
             )
             return json.loads(response.text)
         except Exception as e:
             print(f"Attempt {attempt} ({model_name}) busy: {e}. Retrying in 6s...")
             time.sleep(6)
-    return []
+    return None
 
-def scan_contact_sheet(sheet_img, batch_lots_dict):
+def triage_sheet_for_ambiguous_and_tech(sheet_img):
+    """Stage 1: Flags ALL ambiguous box lots, records/books, cameras, games & tech for full-res zoom."""
     prompt = """
-    You are an aggressive UK eBay reseller hunter inspecting a 9-lot auction grid (each photo is labeled "Lot X" in yellow).
-    DO NOT skip potential opportunities—flag EVERY square that shows ANY of the following:
-    1. Mechanical film cameras (Canon, Nikon, Olympus, Pentax, Minolta, Zenith, Praktica, Leica) or digital cameras/lenses/camcorders.
-    2. Retro consoles, controllers, handhelds (PSP, PS1, PS2, PS3, DS, Game Boy, Wii, Xbox, Sega).
-    3. Video game cases/spines (especially PSP, PS2, PS1, Nintendo games buried inside mixed boxes or bags).
-    4. Mixed electrical boxes, tubs of cables/chargers/tech, Walkmans, iPods, headphones, or boxed gadgets.
+    You are a sharp UK eBay reseller triaging a 9-lot auction grid (each square is labeled "Lot X").
+    Your job is to flag EVERY square that could hide resale value—especially AMBIGUOUS MULTI-ITEM LOTS!
+    Flag a lot if it shows ANY of the following:
+    1. AMBIGUOUS / MIXED BOXES OR CRATES: Cardboard boxes, plastic tubs, bags, or piles containing multiple items (e.g., boxes of vinyl records, books, DVDs/CDs, cables, mixed household tech, collectables, toys, tools, or unsorted job lots).
+    2. CAMERAS & OPTICS: Mechanical film cameras, digital cameras, camcorders, lenses, binoculars.
+    3. GAMING & ELECTRONICS: Retro/modern consoles, handhelds (PSP, DS, Game Boy), controllers, game cases/spines, Walkmans, iPods, audio gear, boxed gadgets.
     
-    ONLY ignore pure antiques, pottery, glass, wooden furniture, paintings, heavy CRT TVs, and office printers.
-    Be generous in spotting mixed boxes—if a box looks like mixed electronics or games, flag it!
+    ONLY skip obvious single low-value decorative items (e.g., a single ceramic mug, single glass vase, single painting, single wooden chair, or heavy CRT TV/office printer).
+    When in doubt, FLAG IT so we can zoom in at full resolution!
 
-    Respond strictly as a JSON list of matching lots (or [] if none on this 9-lot sheet):
-    [
-      {
-        "lot_number": "Lot 53",
-        "summary": "Four vintage cameras",
-        "items": [
-          {"name": "4x Vintage cameras bundle", "ebay_query": "vintage film camera bundle", "ai_est_gbp": 65.0}
-        ],
-        "confidence": "High"
-      }
-    ]
+    Return strictly a JSON list of lot numbers to zoom in on, e.g. ["Lot 12", "Lot 53", "Lot 121"] (or [] if none).
     """
-    matches = call_gemini_with_retry(sheet_img, prompt)
-    winners = []
-    for m in matches:
-        lot_num = m.get("lot_number", "").strip()
-        lot = batch_lots_dict.get(lot_num)
-        if not lot:
-            continue
-        total_ebay_sold = 0.0
-        pricing_notes = []
-        for item in m.get("items", []):
-            live_sold = get_ebay_uk_sold_price(item.get("ebay_query", item.get("name", "")))
-            if live_sold:
-                total_ebay_sold += live_sold
-                pricing_notes.append(f"{item['name']} (£{live_sold:.0f} eBay sold)")
-            else:
-                fallback = float(item.get("ai_est_gbp", 0))
-                total_ebay_sold += fallback
-                pricing_notes.append(f"{item['name']} (~£{fallback:.0f} est)")
-                
-        # 0% eBay fees!
-        net_after_ebay = total_ebay_sold * (1.0 - EBAY_FEE_RATE)
-        max_hammer_bid = (net_after_ebay - lot["postage_cost"] - MIN_NET_PROFIT) / (1.0 + lot["buyers_premium"])
+    res = call_gemini_json([sheet_img, prompt])
+    return res if isinstance(res, list) else []
+
+def deep_inspect_single_lot(lot):
+    """Stage 2: Downloads full-HD photo, identifies EVERY individual item inside, and checks eBay UK sold prices."""
+    hd_img = download_full_res(lot)
+    if not hd_img:
+        return None
         
-        print(f"  -> Spotted {lot_num}: {m.get('summary')} | Est eBay Sold: £{total_ebay_sold:.2f} | Max Bid: £{max_hammer_bid:.2f}")
+    prompt = """
+    You are an expert UK eBay reseller doing a deep, forensic inspection of this full-resolution auction photo.
+    Use your head and look closely at EVERY SINGLE ITEM visible in this lot (especially inside boxes, crates, or piles—read visible spines, labels, sleeves, brand logos, and model numbers).
+    
+    Break down the lot item-by-item:
+    - Identify every distinct item or identifiable sub-group (e.g., specific vinyl records/artists, specific book titles/sets, specific PS2/PSP/Nintendo games, specific camera models, consoles, or branded gadgets).
+    - Do NOT lump everything into one vague guess if you can identify individual pieces.
+    - Give a clean, realistic eBay UK search query for each individual item so we can look up live sold prices, plus your conservative UK eBay sold estimate in GBP.
+    
+    If the lot genuinely contains only worthless junk (e.g., common Reader's Digest books, James Last records, broken unbranded plastic), set "worth_bidding": false.
+    Otherwise, respond strictly in valid JSON:
+    {
+      "worth_bidding": true,
+      "lot_type": "Ambiguous Box Lot / Cameras / Gaming / Mixed Tech",
+      "summary": "Concise overview of what is inside the lot",
+      "items": [
+        {"name": "Specific item 1 identified", "ebay_query": "exact eBay UK search terms", "ai_est_gbp": 25.0},
+        {"name": "Specific item 2 identified", "ebay_query": "exact eBay UK search terms", "ai_est_gbp": 18.0}
+      ],
+      "confidence": "High/Medium/Low"
+    }
+    """
+    data = call_gemini_json([hd_img, prompt])
+    if not data or not data.get("worth_bidding"):
+        return None
         
-        if max_hammer_bid >= 3.0:
-            winners.append({
-                "Auction": lot["auction_name"],
-                "Lot": lot_num,
-                "Summary": m.get("summary"),
-                "eBay UK Comps Breakdown": " | ".join(pricing_notes),
-                "Confidence": m.get("confidence"),
-                "Total Est. eBay UK Sold (£)": round(total_ebay_sold, 2),
-                "Postage/Collection (£)": lot["postage_cost"],
-                "MAX HAMMER BID (£)": round(max_hammer_bid, 2),
-                "Direct Link": lot["lot_url"]
-            })
-    return winners
+    total_ebay_sold = 0.0
+    pricing_notes = []
+    for item in data.get("items", []):
+        live_sold = get_ebay_uk_sold_price(item.get("ebay_query", item.get("name", "")))
+        if live_sold:
+            total_ebay_sold += live_sold
+            pricing_notes.append(f"{item['name']} (£{live_sold:.0f} eBay sold)")
+        else:
+            fallback = float(item.get("ai_est_gbp", 0))
+            total_ebay_sold += fallback
+            pricing_notes.append(f"{item['name']} (~£{fallback:.0f} est)")
+            
+    # 0% eBay fees!
+    net_after_ebay = total_ebay_sold * (1.0 - EBAY_FEE_RATE)
+    max_hammer_bid = (net_after_ebay - lot["postage_cost"] - MIN_NET_PROFIT) / (1.0 + lot["buyers_premium"])
+    
+    print(f"  [DEEP SCAN] {lot['lot_number']}: {data.get('summary')} -> Est eBay Sold: £{total_ebay_sold:.2f} | Max Bid: £{max_hammer_bid:.2f}")
+    
+    if max_hammer_bid >= 3.0:
+        return {
+            "Auction": lot["auction_name"],
+            "Lot": lot["lot_number"],
+            "Category": data.get("lot_type"),
+            "Summary": data.get("summary"),
+            "Item-by-Item eBay UK Comps": " | ".join(pricing_notes),
+            "Confidence": data.get("confidence"),
+            "Total Est. eBay UK Sold (£)": round(total_ebay_sold, 2),
+            "Postage/Collection (£)": lot["postage_cost"],
+            "MAX HAMMER BID (£)": round(max_hammer_bid, 2),
+            "Direct Link": lot["lot_url"]
+        }
+    return None
 
 if __name__ == "__main__":
     urls = load_target_urls()
     print(f"Loaded {len(urls)} URL(s) from auctions.txt")
     all_winners = []
+    
     for url in urls:
         lots = scrape_catalogue(url)
-        print(f"Total lots collected: {len(lots)}. Downloading 500px images...")
+        print(f"Total lots collected: {len(lots)}. Stage 1: Triaging for ambiguous boxes, cameras & tech...")
         with ThreadPoolExecutor(max_workers=15) as executor:
             downloaded = list(executor.map(download_thumb, lots))
+            
         batch_size = 9
         total_sheets = math.ceil(len(downloaded) / batch_size)
+        lots_to_zoom = []
+        lot_lookup = {l["lot_number"]: l for l in lots}
+        
         for i in range(0, len(downloaded), batch_size):
             batch = downloaded[i:i + batch_size]
-            batch_dict = {lot["lot_number"]: lot for lot, _ in batch}
             sheet_img = build_contact_sheet(batch)
-            print(f"Scanning grid {(i // batch_size) + 1}/{total_sheets}...")
-            all_winners.extend(scan_contact_sheet(sheet_img, batch_dict))
-            time.sleep(4.5)
+            print(f"Triaging grid {(i // batch_size) + 1}/{total_sheets}...")
+            flagged = triage_sheet_for_ambiguous_and_tech(sheet_img)
+            for lot_num in flagged:
+                if lot_num.strip() in lot_lookup:
+                    lots_to_zoom.append(lot_lookup[lot_num.strip()])
+            time.sleep(4.2)
+            
+        print(f"Stage 2: Deep full-HD inspection on {len(lots_to_zoom)} ambiguous/tech lots...")
+        for idx, lot in enumerate(lots_to_zoom, start=1):
+            print(f"Inspecting {idx}/{len(lots_to_zoom)}: {lot['lot_number']}...")
+            winner = deep_inspect_single_lot(lot)
+            if winner:
+                all_winners.append(winner)
+            time.sleep(4.2)
             
     df = pd.DataFrame(all_winners)
     if not df.empty:
