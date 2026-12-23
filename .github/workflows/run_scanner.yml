@@ -18,7 +18,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install required libraries
-        run: pip install requests beautifulsoup4 pandas pillow google-genai
+        run: pip install curl_cffi beautifulsoup4 pandas pillow google-genai requests
 
       - name: Run the scanner
         env:
