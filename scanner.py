@@ -1,367 +1,619 @@
-import os
-import re
-import time
+"""Auction scanner: fail-closed catalogue audit, Gemini photo triage, UK sold comps.
+
+Usage (Windows PowerShell):
+    py -m pip install -r requirements_auction_scanner.txt
+    $env:GEMINI_API_KEY = 'your-key'
+    py auction_scanner_corrected.py --urls auctions.txt --settings scanner_settings.json
+
+Outputs: catalogue_audit.csv, shortlist.csv, pricing_evidence.csv, scan_summary.json.
+No automatic bidding; maximum bids are advisory and unavailable without verified fees/comps.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import re
 import statistics
-import urllib.parse
-import pandas as pd
-from curl_cffi import requests as cffi_requests
-from bs4 import BeautifulSoup
+import time
 from concurrent.futures import ThreadPoolExecutor
-from google import genai
-from google.genai import types
-from PIL import Image, ImageDraw
+from dataclasses import dataclass, field
 from io import BytesIO
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
-# ==========================================
-# SETTINGS (0% EBAY FEES, £30 MIN PROFIT)
-# ==========================================
-MIN_NET_PROFIT = 30.00       # Minimum £30 net profit required
-EBAY_FEE_RATE = 0.00         # 0% eBay UK private seller fees
-LOCAL_POSTCODE_PREFIXES = ("CH", "LL", "WA", "CW", "SY", "L", "M", "ST", "SK")
-LOCAL_AUCTIONEERS = ("morgan evans", "north wales", "warrington", "whittaker", "south cheshire", "tower")
-DEFAULT_POSTAGE_COST = 25.0
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw
 
-# Vague/Sleeper keywords that bypass Stage 1 grid triage for full multi-photo inspection
-SLEEPER_KEYWORDS = (
-    "job lot", "joblot", "assorted", "mixed box", "box of", "boxes of",
-    "house clearance", "untested", "electronics", "cameras", "consoles",
-    "retro", "video games", "gaming", "bag of", "tub of", "crate of",
-    "miscellaneous", "sundries", "various"
-)
+try:
+    from curl_cffi import requests as http
+    CURL = True
+except ImportError:
+    import requests as http
+    CURL = False
 
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-ebay_price_cache = {}
+ROOT = Path(__file__).resolve().parent
+LOT_ID_RE = re.compile(r"\b(?:lot\s*#?\s*)?(\d{1,5}[A-Z]?)\b", re.I)
+LOT_LINK_RE = re.compile(r"/(?:lot|lots)/|/lot[-_/]|lotid=|lot_id=", re.I)
+PHOTO_RE = re.compile(r"images_lots|/lots?/|lotimages|lot_image", re.I)
+SLEEPER = ("job lot", "joblot", "assorted", "mixed", "box of", "boxes of", "house clearance",
+           "untested", "electronic", "camera", "camcorder", "console", "retro", "video game",
+           "gaming", "bag of", "tub of", "crate of", "miscellaneous", "sundries", "various",
+           "handheld", "collection of", "bundle")
+LENS_ONLY_RE = re.compile(r"\b(?:lens|lenses|filter|filters)\b", re.I)
 
-def load_target_urls():
-    if os.path.exists("auctions.txt"):
-        with open("auctions.txt", "r") as f:
-            return [line.strip() for line in f if line.strip() and not line.startswith("#")]
-    return []
 
-def get_ebay_uk_sold_price(search_query):
-    """Cross-references live eBay UK Sold/Completed listings (Used/Working condition)."""
-    clean_query = search_query.strip().lower()
-    if clean_query in ebay_price_cache:
-        return ebay_price_cache[clean_query]
-    try:
-        encoded = urllib.parse.quote_plus(search_query)
-        url = f"https://ebay.co.uk{encoded}&LH_Sold=1&LH_Complete=1&LH_ItemCondition=3000&_sop=13"
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=12)
-        soup = BeautifulSoup(resp.text, "html.parser")
-        prices = []
-        for span in soup.select(".s-item__price"):
-            txt = span.get_text(strip=True)
-            if "to" in txt.lower():
-                continue
-            match = re.search(r'£(\d+(?:,\d{3})*(?:\.\d{2})?)', txt)
-            if match:
-                val = float(match.group(1).replace(",", ""))
-                if 3.0 <= val <= 1500.0:
-                    prices.append(val)
-            if len(prices) >= 8:
-                break
-        if len(prices) >= 2:
-            median_price = round(statistics.median(prices), 2)
-            ebay_price_cache[clean_query] = median_price
-            return median_price
-    except Exception:
-        pass
-    ebay_price_cache[clean_query] = None
-    return None
+@dataclass
+class Settings:
+    min_net_profit: float = 30.0
+    ebay_fee_rate: float = 0.0  # Check actual seller account/category separately
+    inbound_cost: float = 25.0  # Conservative placeholder, overridden for each auction
+    testing_packing_cost: float = 12.0
+    risk_haircut: float = 0.20
+    auction_premium_incl_vat: float | None = None  # NO auto-bid without verified fees
+    platform_fee_rate: float | None = None  # Must be explicitly confirmed incl VAT, if any
+    max_workers: int = 6
+    max_catalogue_pages: int = 150
+    gemini_model: str = "gemini-2.5-flash"
+    min_sold_comps: int = 3
+    wait_between_ai_calls: float = 1.5
+    auction_overrides: dict[str, dict] = field(default_factory=dict)
 
-def is_sleeper_title(title):
-    """Checks if a lot title is vague or high-potential enough to fast-track."""
-    t = title.lower()
-    return any(kw in t for kw in SLEEPER_KEYWORDS)
+    @classmethod
+    def load(cls, path: Path) -> "Settings":
+        settings = cls()
+        if path.exists():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            for key, value in payload.items():
+                if not hasattr(settings, key):
+                    raise ValueError(f"Unrecognised settings key: {key}")
+                setattr(settings, key, value)
+        for name in ("risk_haircut", "ebay_fee_rate", "min_net_profit", "testing_packing_cost", "inbound_cost"):
+            if getattr(settings, name) < 0:
+                raise ValueError(f"{name} cannot be negative")
+        if not 0 <= settings.risk_haircut < 1 or settings.ebay_fee_rate >= 1:
+            raise ValueError("risk_haircut/ebay_fee_rate out of range")
+        return settings
 
-def scrape_catalogue(base_url):
-    """Scrapes all pages, capturing full-HD photo URLs AND lot titles."""
-    lots = []
-    seen_lots = set()
-    domain = "https://easyliveauction.com"
-    
-    resp = cffi_requests.get(base_url, impersonate="chrome124", timeout=25)
-    soup = BeautifulSoup(resp.text, "html.parser")
-    
-    title_tag = soup.find(["h4", "h1"])
-    auction_name = title_tag.get_text(strip=True) if title_tag else "Unknown Auction"
+
+def request(url: str, timeout: int = 20):
+    kwargs = {"timeout": timeout, "headers": {"User-Agent": "Mozilla/5.0 (compatible; AuctionAudit/1.0)"}}
+    if CURL:
+        kwargs["impersonate"] = "chrome"
+    response = http.get(url, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+def page_url(base_url: str, page: int) -> str:
+    """Easy Live Auction uses currentPage; preserve other query params."""
+    u = urlparse(base_url)
+    q = dict(parse_qsl(u.query, keep_blank_values=True))
+    q.pop("page", None)
+    q["currentPage"] = str(page)
+    return urlunparse(u._replace(query=urlencode(q)))
+
+
+def canonical_photo(url: str) -> str:
+    u = urlparse(url)
+    new_path = re.sub(r"_(PREVIEW|THUMB|LIVE)(?=\.[^.\/]+$)", "", u.path, flags=re.I)
+    return urlunparse(u._replace(path=new_path))
+
+
+def clean_lot_number(s: str) -> str | None:
+    text = (s or "").strip()
+    m = re.search(r"\bLot\s*#?\s*(\d+[A-Z]?)\b", text, re.I)
+    if not m:
+        m = re.fullmatch(r"\s*(\d+[A-Z]?)\s*", text, re.I)
+    return m.group(1).upper() if m else None
+
+
+def get_lot_id_from_card(node: Any, link: str) -> str | None:
+    for tag in [node, node.find(["h2", "h3", "h4", "strong"])]:
+        if tag is not None:
+            for val in (tag.get("data-lot-number"), tag.get("data-lot"), tag.get_text(" ", strip=True)[:100]):
+                n = clean_lot_number(val or "")
+                if n:
+                    return n
+    # Some sites use /lot/123 or /lot-123 as URL suffixes
+    match = re.search(r"(?:/lot/|/lot-|lotid=)(\d+[A-Z]?)\b", link, re.I)
+    return match.group(1).upper() if match else None
+
+
+def extract_lots_from_html(html: str, current_url: str, auction_name: str) -> list[dict]:
+    """Find genuine lot cards/links; NEVER fabricate a lot number from position."""
+    soup = BeautifulSoup(html, "html.parser")
+    results: dict[str, dict] = {}
+    # Prefer named lot cards with links, but allow image-based fallback.
+    for a in soup.find_all("a", href=True):
+        href = urljoin(current_url, a["href"])
+        if not LOT_LINK_RE.search(href) and not clean_lot_number(a.get_text(" ", strip=True)[:90]):
+            continue
+        card = a.find_parent(attrs={"class": re.compile(r"lot|product|item|card", re.I)}) or a.parent
+        if not card:
+            continue
+        title = card.get_text(" ", strip=True)[:250]
+        num = get_lot_id_from_card(card, href) or clean_lot_number(a.get_text(" ", strip=True))
+        if not num or len(title) < 3:
+            continue
+        images = [urljoin(current_url, x.get("data-src") or x.get("src") or "") for x in card.find_all("img")]
+        images = [x for x in images if urlparse(x).scheme in ("http", "https") and PHOTO_RE.search(x)]
+        existing = results.get(num)
+        if existing and len(existing["photo_urls"]) >= len(images):
+            continue
+        results[num] = dict(auction=auction_name, lot_number=num, title=title,
+                            url=href, photo_urls=list(dict.fromkeys(images)))
+    # Fallback: explicit alt='Lot 123...' images in catalogue cards.
+    for img in soup.find_all("img"):
+        num = clean_lot_number(img.get("alt", ""))
+        if not num or num in results:
+            continue
+        node = img.find_parent(attrs={"class": re.compile(r"lot|item|card", re.I)}) or img.parent
+        link = node.find("a", href=True) if node else None
+        url = urljoin(current_url, link["href"]) if link else current_url
+        title = node.get_text(" ", strip=True)[:250] if node else f"Lot {num}"
+        src = img.get("data-src") or img.get("src") or ""
+        results[num] = dict(auction=auction_name, lot_number=num, title=title or f"Lot {num}",
+                            url=url, photo_urls=[urljoin(current_url, src)] if src else [])
+    return list(results.values())
+
+
+def advertised_count(html: str) -> int | None:
+    soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text(" ", strip=True)
-    
-    fee_matches = re.findall(r'(\d{2}(?:\.\d+)?)\s*%\s*inc\s*VAT', text, re.IGNORECASE)
-    buyers_premium = float(min(fee_matches)) / 100.0 if fee_matches else 0.24
-    
-    postcode_match = re.search(r'\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b', text)
-    postcode = postcode_match.group(1) if postcode_match else "UNKNOWN"
-    is_local = postcode.startswith(LOCAL_POSTCODE_PREFIXES) or any(k in (auction_name + " " + text).lower() for k in LOCAL_AUCTIONEERS)
-    postage_cost = 0.0 if is_local else DEFAULT_POSTAGE_COST
-    
-    page_nums = [int(a.get_text(strip=True)) for a in soup.find_all("a") if a.get_text(strip=True).isdigit()]
-    max_pages = max([p for p in page_nums if p <= 50]) if page_nums else 10
-    print(f"Auction: {auction_name} | Postcode: {postcode} | Local Collect: {is_local} | Pages: {max_pages}")
-    
-    for page_num in range(1, max_pages + 1):
-        if page_num == 1:
-            page_soup = soup
-            current_url = base_url
-        else:
-            sep = "&" if "?" in base_url else "?"
-            current_url = f"{base_url.rstrip('/')}{sep}page={page_num}"
-            resp = cffi_requests.get(current_url, impersonate="chrome124", timeout=25)
-            page_soup = BeautifulSoup(resp.text, "html.parser")
-            
-        new_count = 0
-        for img in page_soup.find_all("img"):
-            src = img.get("src", "") or img.get("data-src", "")
-            alt = img.get("alt", "").strip()
-            if "images_lots" in src or re.match(r"^Lot\s+\d+", alt, re.IGNORECASE):
-                lot_num = alt if alt else f"Lot_{len(lots)+1}"
-                if lot_num in seen_lots:
-                    continue
-                seen_lots.add(lot_num)
-                new_count += 1
-                if src.startswith("//"):
-                    src = "https:" + src
-                elif src.startswith("/"):
-                    src = domain + src
-                full_res_src = re.sub(r'_(PREVIEW|THUMB|LIVE)\.JPG$', '.JPG', src, flags=re.IGNORECASE)
-                
-                card = img.find_parent("div", class_=re.compile(r"lot|item|col", re.IGNORECASE)) or img.find_parent("div")
-                lot_title = card.get_text(" ", strip=True)[:180] if card else lot_num
-                link_tag = card.find("a", href=True) if card else None
-                lot_url = domain + link_tag["href"] if link_tag and link_tag["href"].startswith("/") else current_url
-                
-                lots.append({
-                    "auction_name": auction_name[:50],
-                    "lot_number": lot_num,
-                    "lot_title": lot_title,
-                    "thumb_url": src,
-                    "full_res_url": full_res_src,
-                    "lot_url": lot_url,
-                    "buyers_premium": buyers_premium,
-                    "postage_cost": postage_cost,
-                    "is_sleeper": is_sleeper_title(lot_title)
-                })
-        print(f"Page {page_num}: grabbed {new_count} lots (Total: {len(lots)})")
-        if new_count == 0 and page_num > 1:
-            break
-        time.sleep(0.3)
-    return lots
-
-def download_single_image(url, max_dim=850):
-    try:
-        resp = cffi_requests.get(url, impersonate="chrome124", timeout=10)
-        if resp.status_code == 200 and len(resp.content) > 2000:
-            img = Image.open(BytesIO(resp.content)).convert("RGB")
-            img.thumbnail((max_dim, max_dim))
-            return img
-    except Exception:
-        pass
+    for pattern in (r"(?:total|showing|of)\s+(\d[\d,]*)\s+lots\b",
+                    r"\b(\d[\d,]*)\s+lots\b"):
+        vals = [int(s.replace(",", "")) for s in re.findall(pattern, text, re.I)]
+        if vals:
+            return max(vals)
     return None
 
-def download_highres_for_grid(lot):
-    """Downloads primary 650px image for Stage 1 grid triage."""
-    for url in (lot["full_res_url"], lot["thumb_url"]):
-        img = download_single_image(url, max_dim=650)
-        if img:
-            return lot, img
-    return lot, None
 
-def fetch_lot_gallery_images(lot, primary_img, max_images=4):
-    """Scrapes the individual lot page to grab secondary photos (crucial for job lots & cameras)."""
-    images = [primary_img] if primary_img else []
-    seen_urls = {lot["full_res_url"], lot["thumb_url"]}
-    
-    if not lot["lot_url"] or lot["lot_url"] == lot["thumb_url"]:
-        return images
-        
-    try:
-        resp = cffi_requests.get(lot["lot_url"], impersonate="chrome124", timeout=12)
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for img_tag in soup.find_all("img"):
-                src = img_tag.get("src", "") or img_tag.get("data-src", "")
-                if "images_lots" in src:
-                    if src.startswith("//"):
-                        src = "https:" + src
-                    elif src.startswith("/"):
-                        src = "https://easyliveauction.com" + src
-                    full_src = re.sub(r'_(PREVIEW|THUMB|LIVE)\.JPG$', '.JPG', src, flags=re.IGNORECASE)
-                    if full_src not in seen_urls:
-                        seen_urls.add(full_src)
-                        extra_img = download_single_image(full_src, max_dim=900)
-                        if extra_img:
-                            images.append(extra_img)
-                        if len(images) >= max_images:
-                            break
-    except Exception:
-        pass
-    return images
+def maximum_page(html: str) -> int | None:
+    soup = BeautifulSoup(html, "html.parser")
+    found = []
+    for a in soup.find_all("a", href=True):
+        u = urlparse(a["href"])
+        params = dict(parse_qsl(u.query))
+        p = params.get("currentPage")
+        if p and p.isdigit():
+            found.append(int(p))
+    return max(found) if found else None
 
-def build_2x2_grid(batch):
-    """Stitches 4 large 650px photos per grid (2x2) so consoles & cameras are crystal clear."""
-    cols, rows = 2, 2
-    cell_w, cell_h = 670, 710
-    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (255, 255, 255))
-    draw = ImageDraw.Draw(sheet)
-    for idx, (lot, img) in enumerate(batch):
-        r, c = idx // cols, idx % cols
-        x, y = c * cell_w + 10, r * cell_h + 50
-        draw.rectangle([c * cell_w, r * cell_h, (c + 1) * cell_w, r * cell_h + 45], fill=(0, 0, 0))
-        header_txt = f"{lot['lot_number']} | {lot['lot_title'][:55]}"
-        draw.text((x, r * cell_h + 14), header_txt, fill=(255, 255, 0))
-        if img:
-            sheet.paste(img, (x, y))
-    return sheet
 
-def call_gemini_json(contents_list):
-    """Uses full gemini-2.5-flash vision first, with lite fallback."""
-    models = ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
-    for attempt, model_name in enumerate(models, start=1):
+def scrape_catalogue(url: str, settings: Settings) -> tuple[list[dict], dict]:
+    first = request(page_url(url, 1)).text
+    soup = BeautifulSoup(first, "html.parser")
+    heading = soup.find(["h1", "h2", "h4"])
+    name = heading.get_text(" ", strip=True)[:100] if heading else urlparse(url).path
+    claimed = advertised_count(first)
+    known_last = maximum_page(first)
+    all_lots: dict[str, dict] = {}
+    seen_signatures: set[tuple[str, ...]] = set()
+    errors = []
+    pages_read = 0
+    for p in range(1, settings.max_catalogue_pages + 1):
         try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents_list,
-                config=types.GenerateContentConfig(response_mime_type="application/json")
-            )
-            return json.loads(response.text)
-except Exception as e:
-print(f"Attempt {attempt} ({model_name}) busy: {e}. Retrying in 6s...")
-time.sleep(6)
-return None
-def triage_2x2_grid(sheet_img):
-"""Stage 1: High-res 2x2 triage tuned for consoles, cameras, and vague job lots."""
-prompt = (
-"You are a sharp UK eBay reseller inspecting a 4-lot auction grid (2x2). "
-"Each square has a yellow header with the Lot Number and Title.\n"
-"Flag EVERY lot that contains ANY of the following:\n"
-"1. CAMERAS & LENSES (HIGH PRIORITY): Any 35mm film cameras (compact point-and-shoots like Olympus Mju/Yashica/Canon Sure Shot, "
-"rangefinders, SLRs), medium format cameras, cult early-2000s digital compacts (Canon IXUS/PowerShot, Sony Cyber-shot, Fujifilm), "
-"camcorders, or prime/vintage lenses.\n"
-"2. GAMES CONSOLES & HANDHELDS (HIGH PRIORITY): Any PlayStation (PS1-PS5, PSP, Vita), Xbox, Nintendo (Switch, Wii, Wii U, "
-"GameCube, N64, SNES, NES, DS, 3DS, Game Boy), Sega, Atari, or retro plug-and-play consoles—including boxed consoles, loose consoles, or controllers.\n"
-"3. VIDEO GAMES & BUNDLES: Any PSP, PS1-PS5, Xbox, Nintendo, or PC game cases/discs/cartridges (even partially visible inside boxes or bags).\n"
-"4. VAGUE JOB LOTS & COLLECTABLES: Mixed boxes/tubs of untested electronics, cables, Walkmans/iPods, Lego, Sylvanian Families, "
-"vintage Star Wars/Transformers/Action Man, or sealed/boxed vintage toys.\n\n"
-"ONLY skip obvious low-value single items (e.g., single modern teddy bear, modern board game, single doll, empty silicone case, "
-"modern cast-iron reproduction, or empty lens hood boxes).\n"
-"When in doubt on cameras, consoles, or mixed boxes, ALWAYS FLAG IT!\n\n"
-'Return strictly a JSON list of matching lot numbers, e.g. ["Lot 12", "Lot 45"] (or [] if none).'
-)
-res = call_gemini_json([sheet_img, prompt])
-return res if isinstance(res, list) else []
-def deep_inspect_single_lot(lot, hd_img):
-"""Stage 2: Multi-photo forensic item-by-item inspection with live eBay UK pricing & detailed justification."""
-gallery_images = fetch_lot_gallery_images(lot, hd_img, max_images=4)
-if not gallery_images:
-return None
-prompt = (
-f"You are an expert UK eBay reseller doing a forensic item-by-item inspection of this auction lot across {len(gallery_images)} photo(s).\n"
-f'Auction Lot Title: "{lot["lot_title"]}"\n\n'
-"Inspect ALL provided photos carefully (including items partially hidden in secondary photos or at the bottom of boxes):\n"
-"- CAMERAS & GLASS: Check for desirable 35mm compacts (Olympus Mju, Yashica T4/T5, Contax, Ricoh, Canon Sure Shot, Nikon), "
-"mechanical SLRs (Pentax K1000, Olympus OM-1/OM-2, Nikon FM/FE, Canon AE-1), fast prime lenses (f/1.2, f/1.4, f/1.8, f/2.0, M42, Carl Zeiss), "
-"and early 2000s CCD digital compacts (Canon IXUS, Sony Cyber-shot). Discount common 1990s plastic autofocus SLR bodies with slow kit zooms "
-"(e.g. Canon EOS 300/500 with 28-80mm) to £10-£15 max.\n"
-"- CONSOLES & GAMING: Check for PlayStation, Xbox, Nintendo handhelds/consoles, official controllers, and individual game titles/spines.\n"
-"- JOB LOTS / VAGUE LOTS: Break down the high-value anchor items inside the box that pay for the whole lot.\n\n"
-"ANTI-FALSE-ALARM RULES:\n"
-"1. NEVER value an empty console/camera box or silicone protector sleeve as a real working device.\n"
-"2. NEVER value plastic lens hoods, empty filters, or broken battery doors as working lenses.\n"
-"3. Discount loose/incomplete modern toys where key parts are missing.\n"
-"4. Ignore modern cast-iron novelty reproductions.\n\n"
-"Break down each identifiable item separately with a clean eBay UK search query and realistic UK eBay sold price in GBP.\n"
-'Write a thorough, sharp 2-3 sentence "justification" explaining WHY this lot has strong resale appeal '
-"(e.g. specific sleeper models spotted in secondary photos, high sell-through demand, low postage weight, or margin safety net).\n\n"
-'If the lot is genuinely low-value junk, set "worth_bidding": false.\n'
-"Otherwise respond strictly in valid JSON:\n"
-"{\n"
-'  "worth_bidding": true,\n'
-'  "lot_type": "Cameras & Lenses / Consoles & Gaming / Vague Job Lot / Collectables",\n'
-'  "summary": "Concise list of main items seen across all photos",\n'
-'  "justification": "2-3 sentences explaining why this lot is desirable for UK eBay resale and where the profit sits",\n'
-'  "items": [\n'
-'    {"name": "Exact item 1", "ebay_query": "eBay UK search terms", "ai_est_gbp": 45.0}\n'
-"  ],\n"
-'  "confidence": "High/Medium/Low"\n'
-"}"
-)
-contents = gallery_images + [prompt]
-data = call_gemini_json(contents)
-if not data or not data.get("worth_bidding"):
-return None
-total_ebay_sold = 0.0
-pricing_notes = []
-for item in data.get("items", []):
-live_sold = get_ebay_uk_sold_price(item.get("ebay_query", item.get("name", "")))
-if live_sold:
-total_ebay_sold += live_sold
-pricing_notes.append(f"{item['name']} (£{live_sold:.0f} eBay sold)")
-else:
-fallback = float(item.get("ai_est_gbp", 0))
-total_ebay_sold += fallback
-pricing_notes.append(f"{item['name']} (~£{fallback:.0f} est)")
-net_after_ebay = total_ebay_sold * (1.0 - EBAY_FEE_RATE)
-max_hammer_bid = (net_after_ebay - lot["postage_cost"] - MIN_NET_PROFIT) / (1.0 + lot["buyers_premium"])
-print(f"  [DEEP SCAN - {len(gallery_images)} imgs] {lot['lot_number']}: {data.get('summary')} -> Est eBay Sold: £{total_ebay_sold:.2f} | Max Bid: £{max_hammer_bid:.2f}")
-if max_hammer_bid >= 3.0:
-return {
-"Auction": lot["auction_name"],
-"Lot": lot["lot_number"],
-"Category": data.get("lot_type"),
-"Sleeper Fast-Track": "Yes" if lot["is_sleeper"] else "No",
-"Photos Inspected": len(gallery_images),
-"Summary": data.get("summary"),
-"Desirability & Sleeper Justification": data.get("justification"),
-"Item-by-Item eBay UK Comps": " | ".join(pricing_notes),
-"Confidence": data.get("confidence"),
-"Total Est. eBay UK Sold (£)": round(total_ebay_sold, 2),
-"Postage/Collection (£)": lot["postage_cost"],
-"MAX HAMMER BID (£)": round(max_hammer_bid, 2),
-"Direct Link": lot["lot_url"]
-}
-return None
-if name == "main":
-urls = load_target_urls()
-print(f"Loaded {len(urls)} URL(s) from auctions.txt")
-all_winners = []
-for url in urls:
-lots = scrape_catalogue(url)
-print(f"Total lots collected: {len(lots)}. Downloading 650px HD images...")
-with ThreadPoolExecutor(max_workers=15) as executor:
-downloaded = list(executor.map(download_highres_for_grid, lots))
-lots_to_zoom = []
-grid_candidates = []
-downloaded_lookup = {l["lot_number"]: (l, img) for l, img in downloaded}
-# Separate vague/sleeper titles for automatic Stage 2 inspection
-for l, img in downloaded:
-if l["is_sleeper"]:
-lots_to_zoom.append((l, img))
-else:
-grid_candidates.append((l, img))
-print(f"Fast-tracked {len(lots_to_zoom)} vague/sleeper lots directly to Stage 2.")
-batch_size = 4
-total_sheets = math.ceil(len(grid_candidates) / batch_size)
-for i in range(0, len(grid_candidates), batch_size):
-batch = grid_candidates[i:i + batch_size]
-sheet_img = build_2x2_grid(batch)
-print(f"Triaging 2x2 grid {(i // batch_size) + 1}/{total_sheets}...")
-flagged = triage_2x2_grid(sheet_img)
-for lot_num in flagged:
-clean_num = lot_num.strip()
-if clean_num in downloaded_lookup:
-lots_to_zoom.append(downloaded_lookup[clean_num])
-time.sleep(4.2)
-print(f"Stage 2: Multi-photo forensic inspection on {len(lots_to_zoom)} flagged lots...")
-for idx, (lot, hd_img) in enumerate(lots_to_zoom, start=1):
-print(f"Inspecting {idx}/{len(lots_to_zoom)}: {lot['lot_number']}...")
-winner = deep_inspect_single_lot(lot, hd_img)
-if winner:
-all_winners.append(winner)
-time.sleep(4.2)
-df = pd.DataFrame(all_winners)
-if not df.empty:
-df = df.sort_values(by="MAX HAMMER BID (£)", ascending=False)
-df.to_csv("shortlist.csv", index=False)
-print(f"Done! Found {len(all_winners)} profitable lots. Saved to shortlist.csv.")
+            content = first if p == 1 else request(page_url(url, p)).text
+            batch = extract_lots_from_html(content, page_url(url, p), name)
+        except Exception as exc:
+            errors.append(f"page {p}: {exc}")
+            break
+        signature = tuple(x["lot_number"] for x in batch)
+        if not batch:
+            if p == 1:
+                errors.append("No lots parsed on page 1: site markup may have changed")
+            break
+        if signature in seen_signatures:
+            # Server returned same page despite changing currentPage: fail coverage audit.
+            if known_last and p <= known_last:
+                errors.append(f"Repeated page results at page {p} before claimed last page {known_last}")
+            break
+        seen_signatures.add(signature)
+        pages_read += 1
+        for lot in batch:
+            if lot["lot_number"] in all_lots and all_lots[lot["lot_number"]]["url"] != lot["url"]:
+                errors.append(f"conflicting URL for lot {lot['lot_number']}")
+            all_lots.setdefault(lot["lot_number"], lot)
+        print(f"{name}: page {p}, {len(batch)} found, {len(all_lots)} unique")
+        if known_last and p >= known_last:
+            break
+        time.sleep(.15)
+    else:
+        errors.append("Page safety limit reached")
+    if claimed is not None and claimed != len(all_lots):
+        errors.append(f"Advertised {claimed}, retrieved {len(all_lots)} unique lots")
+    if known_last and pages_read < known_last:
+        errors.append(f"Read {pages_read} pages, expected {known_last}")
+    if not all_lots:
+        errors.append("No lots recovered")
+    meta = dict(auction=name, url=url, advertised_lots=claimed, captured_lots=len(all_lots),
+                pages_read=pages_read, advertised_pages=known_last, errors=errors,
+                coverage_status="REVIEW" if errors or claimed is None or known_last is None else "COMPLETE")
+    return list(all_lots.values()), meta
+
+
+def image_from_url(url: str, max_dimension=1100) -> Image.Image | None:
+    if not url:
+        return None
+    try:
+        r = request(canonical_photo(url), timeout=18)
+        if not r.headers.get("Content-Type", "").lower().startswith("image/") and len(r.content) < 2000:
+            return None
+        img = Image.open(BytesIO(r.content)).convert("RGB")
+        img.thumbnail((max_dimension, max_dimension))
+        return img
+    except Exception:
+        return None
+
+
+def first_photo(lot: dict) -> Image.Image | None:
+    for url in lot.get("photo_urls", []):
+        img = image_from_url(url, 650)
+        if img is not None:
+            return img
+    return None
+
+
+def fetch_all_gallery(lot: dict) -> tuple[list[Image.Image], int, list[str]]:
+    urls = list(lot.get("photo_urls", []))
+    errors: list[str] = []
+    if lot["url"] != "":
+        try:
+            html = request(lot["url"]).text
+            soup = BeautifulSoup(html, "html.parser")
+            # Limit to photographic media; duplicates canonicalized.
+            for tag in soup.select("img[src], img[data-src], a[href]"):
+                src = tag.get("data-src") or tag.get("src") or tag.get("href") or ""
+                if PHOTO_RE.search(src) and re.search(r"\.(jpe?g|png|webp)(?:\?|$)", src, re.I):
+                    urls.append(urljoin(lot["url"], src))
+        except Exception as exc:
+            errors.append(f"gallery page: {exc}")
+    images = []
+    distinct_urls = list(dict.fromkeys(canonical_photo(url) for url in urls))
+    for url in distinct_urls:
+        im = image_from_url(url)
+        if im is None:
+            errors.append(f"download failed: {url}")
+        else:
+            images.append(im)
+    return images, len(distinct_urls), errors
+
+
+def make_grid(batch: list[tuple[dict, Image.Image | None]]) -> Image.Image:
+    image = Image.new("RGB", (1340, 1420), "white")
+    draw = ImageDraw.Draw(image)
+    for ix, (lot, photo) in enumerate(batch):
+        x = (ix % 2) * 670
+        y = (ix // 2) * 710
+        draw.rectangle((x, y, x + 669, y + 42), fill="black")
+        draw.text((x + 12, y + 12), f"Lot {lot['lot_number']}: {lot['title'][:65]}", fill="yellow")
+        if photo:
+            im = photo.copy()
+            im.thumbnail((650, 650))
+            image.paste(im, (x + 10, y + 48))
+        else:
+            draw.text((x + 20, y + 80), "MISSING PHOTO - REVIEW", fill="red")
+    return image
+
+
+class Gemini:
+    def __init__(self, settings: Settings):
+        if not os.environ.get("GEMINI_API_KEY"):
+            raise RuntimeError("GEMINI_API_KEY missing. Set it in PowerShell before running.")
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError as exc:
+            raise RuntimeError("Install google-genai; see requirements_auction_scanner.txt") from exc
+        self.client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        self.types = types
+        self.settings = settings
+        self.cache_dir = ROOT / ".scanner_ai_cache"
+        self.cache_dir.mkdir(exist_ok=True)
+
+    def ask(self, images: list[Image.Image], prompt: str) -> Any:
+        # Cache by prompt, images and model. Revised prompts invalidate old results.
+        h = hashlib.sha256((self.settings.gemini_model + prompt).encode())
+        for img in images:
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            h.update(buf.getvalue())
+        path = self.cache_dir / (h.hexdigest() + ".json")
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        last_error = None
+        for retry in range(3):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=[*images, prompt],
+                    config=self.types.GenerateContentConfig(response_mime_type="application/json"))
+                data = json.loads(response.text)
+                path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                time.sleep(self.settings.wait_between_ai_calls)
+                return data
+            except Exception as exc:
+                last_error = exc
+                time.sleep(2 ** retry)
+        raise RuntimeError(f"Gemini failed: {last_error}")
+
+    def triage(self, batch: list[tuple[dict, Image.Image | None]]) -> list[str]:
+        prompt = ("Inspect this 2x2 auction image grid. The header of each square has its lot number. "
+                  "Return only a JSON array of strings containing the LOT NUMBERS WITHOUT THE WORD 'LOT' "
+                  "which have cameras, camcorders, games, consoles, handhelds, retro computers, "
+                  "mixed electronics, collectable toys, or unclear potentially valuable boxed items. "
+                  "Err on the side of including uncertain lots. Do NOT prioritise standalone lenses. "
+                  "An empty square means missing image and must not be judged low value. "
+                  "Do not make up lot numbers. Example: [\"41\",\"508\"]")
+        response = self.ask([make_grid(batch)], prompt)
+        if not isinstance(response, list):
+            raise ValueError("Unexpected Gemini triage JSON (not a list)")
+        valid = {str(lot["lot_number"]).upper() for lot, _ in batch}
+        return [str(x).replace("Lot", "").strip().upper() for x in response
+                if str(x).replace("Lot", "").strip().upper() in valid]
+
+    def inspect(self, lot: dict, images: list[Image.Image]) -> dict:
+        prompt = (f"Inspect all {len(images)} attached photographs of auction lot {lot['lot_number']}: "
+                  f"{lot['title']}. Identify resale-relevant items one by one, including partial items. "
+                  "Do not invent labels or models. Distinguish confidence high/medium/low, "
+                  "whether visible items are devices versus empty boxes or accessories, and condition UNTESTED. "
+                  "Focus on mixed camera/electronics and gaming bundles; lenses alone are low priority. "
+                  "Do NOT claim to know real eBay sold prices: you cannot search eBay in this image call. "
+                  "Return JSON object: {\"worth_inspecting\":true,\"category\":\"...\","
+                  "\"summary\":\"...\",\"justification\":\"...\",\"confidence\":\"high|medium|low\","
+                  "\"items\":[{\"name\":\"...\",\"ebay_query\":\"...\","
+                  "\"identification_confidence\":\"high|medium|low\",\"notes\":\"...\"}]}. "
+                  "If low value set worth_inspecting false and items [].")
+        return self.ask(images, prompt)
+
+
+_evidence_cache: dict[str, dict] = {}
+
+
+def ebay_sold_url(query: str) -> str:
+    return "https://www.ebay.co.uk/sch/i.html?" + urlencode({
+        "_nkw": query, "LH_Sold": 1, "LH_Complete": 1, "LH_PrefLoc": 1,
+        "_sop": 13, "LH_ItemCondition": 3000})
+
+
+def sold_comps(query: str, minimum: int) -> dict:
+    """Return verified-looking visible sold listings with URLs; never invent fallback prices.
+
+    eBay may block/alter markup. In that case status is REVIEW, not a fabricated value.
+    Best-offer-hidden and multi-option listings are excluded.
+    """
+    if query in _evidence_cache:
+        return _evidence_cache[query]
+    result = dict(status="REVIEW", median=None, count=0, listings=[], url=ebay_sold_url(query), query=query)
+    if not query.strip():
+        return result
+    try:
+        resp = request(result["url"])
+        soup = BeautifulSoup(resp.text, "html.parser")
+        text = soup.get_text(" ", strip=True).lower()
+        if any(x in text for x in ("verify you are a human", "captcha", "pardon our interruption")):
+            result["status"] = "BLOCKED"
+        else:
+            for card in soup.select("li.s-item"):
+                title_tag = card.select_one(".s-item__title")
+                price_tag = card.select_one(".s-item__price")
+                anchor = card.select_one("a.s-item__link[href]")
+                if not title_tag or not price_tag or not anchor:
+                    continue
+                title = title_tag.get_text(" ", strip=True)
+                price_txt = price_tag.get_text(" ", strip=True)
+                card_txt = card.get_text(" ", strip=True)
+                if "shop on ebay" in title.lower() or "best offer accepted" in card_txt.lower():
+                    continue
+                if re.search(r"\bto\b|\d\s*[-–]\s*£", price_txt, re.I):
+                    continue
+                m = re.fullmatch(r"£\s*([\d,]+(?:\.\d{1,2})?)", price_txt)
+                if not m:
+                    continue
+                price = float(m.group(1).replace(",", ""))
+                if not (3 <= price <= 5000):
+                    continue
+                link = anchor["href"]
+                if not link.startswith("http"):
+                    continue
+                # Key limitation: visible HTML does not prove exact model/working condition.
+                # Listing title and URL are retained for manual validation.
+                result["listings"].append(dict(title=title, price=price, url=link))
+                if len(result["listings"]) >= 12:
+                    break
+            result["count"] = len(result["listings"])
+            if result["count"] >= minimum:
+                result["median"] = round(statistics.median(x["price"] for x in result["listings"]), 2)
+                result["status"] = "PROVISIONAL"  # always check comparable models manually
+            else:
+                result["status"] = "INSUFFICIENT"
+    except Exception as exc:
+        result["status"] = "ERROR"
+        result["error"] = str(exc)
+    _evidence_cache[query] = result
+    return result
+
+
+def get_auction_costs(meta: dict, settings: Settings) -> dict:
+    """Explicit per-auction settings, keyed by URL substring or name substring."""
+    costs = dict(inbound_cost=settings.inbound_cost,
+                 premium=settings.auction_premium_incl_vat,
+                 platform_fee_rate=settings.platform_fee_rate)
+    for pattern, override in settings.auction_overrides.items():
+        if pattern.lower() in (meta["url"] + " " + meta["auction"]).lower():
+            costs.update(override)
+    return costs
+
+
+def suggested_max_bid(resale: float, settings: Settings, costs: dict) -> float | None:
+    """Bid formula applies risk haircut, selling costs, fixed costs, hammer-linked fees."""
+    premium, platform = costs.get("premium"), costs.get("platform_fee_rate")
+    if premium is None or platform is None:
+        return None
+    if premium < 0 or platform < 0:
+        return None
+    proceeds = resale * (1 - settings.risk_haircut) * (1 - settings.ebay_fee_rate)
+    numerator = proceeds - settings.min_net_profit - costs["inbound_cost"] - settings.testing_packing_cost
+    return round(max(0.0, numerator / (1 + premium + platform)), 2)
+
+
+def write_csv(path: Path, rows: list[dict], columns: list[str]):
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def load_urls(path: Path) -> list[str]:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing {path}. Put one Easy Live Auction URL on each line.")
+    urls = [s.strip() for s in path.read_text(encoding="utf-8-sig").splitlines()
+            if s.strip() and not s.strip().startswith("#")]
+    if not urls:
+        raise ValueError("No auction URLs in file")
+    return urls
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Audited auction triage + conservative UK sold-price shortlist")
+    parser.add_argument("--urls", default=str(ROOT / "auctions.txt"))
+    parser.add_argument("--settings", default=str(ROOT / "scanner_settings.json"))
+    parser.add_argument("--output", default=str(ROOT / "scan_output"))
+    parser.add_argument("--catalogue-only", action="store_true", help="Test catalogue coverage without Gemini")
+    args = parser.parse_args()
+    settings = Settings.load(Path(args.settings))
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    urls = load_urls(Path(args.urls))
+    ai = None if args.catalogue_only else Gemini(settings)
+    audit: list[dict] = []
+    shortlist: list[dict] = []
+    evidence: list[dict] = []
+    summaries = []
+
+    for url in urls:
+        try:
+            lots, meta = scrape_catalogue(url, settings)
+        except Exception as exc:
+            summaries.append(dict(url=url, coverage_status="FAILED", errors=[str(exc)], captured_lots=0))
+            continue
+        summaries.append(meta)
+        costs = get_auction_costs(meta, settings)
+        if args.catalogue_only:
+            for lot in lots:
+                audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
+                              "Status": "CATALOGUED", "Reason": "Catalogue-only mode", "Link": lot["url"]})
+            continue
+        with ThreadPoolExecutor(max_workers=settings.max_workers) as executor:
+            first_images = list(executor.map(first_photo, lots))
+        candidates: dict[str, tuple[dict, Image.Image | None]] = {}
+        other: list[tuple[dict, Image.Image | None]] = []
+        statuses: dict[str, tuple[str, str]] = {}
+        for lot, image in zip(lots, first_images):
+            number = lot["lot_number"]
+            if image is None:
+                statuses[number] = ("REVIEW", "No readable overview photo")
+                candidates[number] = (lot, image)  # gallery may still contain images
+            elif any(k in lot["title"].lower() for k in SLEEPER):
+                statuses[number] = ("CANDIDATE", "Sleeper title")
+                candidates[number] = (lot, image)
+            else:
+                other.append((lot, image))
+        for start in range(0, len(other), 4):
+            batch = other[start:start + 4]
+            try:
+                flagged = set(ai.triage(batch))
+                for lot, image in batch:
+                    if lot["lot_number"] in flagged:
+                        candidates[lot["lot_number"]] = (lot, image)
+                        statuses[lot["lot_number"]] = ("CANDIDATE", "AI screen")
+                    else:
+                        statuses[lot["lot_number"]] = ("SCREENED_OUT", "AI first-image triage only")
+            except Exception as exc:
+                for lot, image in batch:
+                    candidates[lot["lot_number"]] = (lot, image)
+                    statuses[lot["lot_number"]] = ("REVIEW", f"Triage failed: {exc}")
+        for num, (lot, _) in candidates.items():
+            images, photo_count, gallery_errors = fetch_all_gallery(lot)
+            if not images:
+                statuses[num] = ("REVIEW", "No photos readable; " + "; ".join(gallery_errors[:2]))
+                continue
+            try:
+                # Analyze ALL images in chunks of 6, then consolidate item identifications.
+                partials = []
+                for ix in range(0, len(images), 6):
+                    partials.append(ai.inspect(lot, images[ix:ix + 6]))
+                merged: dict[str, Any] = dict(items=[], summaries=[], justifications=[], confidences=[])
+                for part in partials:
+                    if not isinstance(part, dict):
+                        continue
+                    merged["items"].extend(part.get("items", []))
+                    merged["summaries"].append(str(part.get("summary", "")))
+                    merged["justifications"].append(str(part.get("justification", "")))
+                    merged["confidences"].append(str(part.get("confidence", "low")))
+                unique: dict[str, dict] = {}
+                for item in merged["items"]:
+                    if not isinstance(item, dict):
+                        continue
+                    key = re.sub(r"\W+", "", str(item.get("name", "")).lower())
+                    if key:
+                        unique.setdefault(key, item)
+                if not unique:
+                    statuses[num] = ("SCREENED_OUT", "Detailed inspection found no definite items")
+                    continue
+                comp_total = 0.0
+                has_gaps = False
+                pricing = []
+                for item in unique.values():
+                    query = str(item.get("ebay_query") or item.get("name") or "")
+                    comp = sold_comps(query, settings.min_sold_comps)
+                    evidence.append({"Auction": lot["auction"], "Lot": num, "Item": item.get("name", ""),
+                                     "Identification confidence": item.get("identification_confidence", "low"),
+                                     "Query": query, "Comp status": comp["status"], "Count": comp["count"],
+                                     "Median (£)": comp["median"] or "", "Search URL": comp["url"],
+                                     "Evidence listings JSON": json.dumps(comp["listings"], ensure_ascii=False)})
+                    if comp["status"] != "PROVISIONAL" or str(item.get("identification_confidence", "low")).lower() != "high":
+                        has_gaps = True
+                    else:
+                        comp_total += comp["median"]
+                    pricing.append(f"{item.get('name')}: {comp['status']} ({comp['count']} comps)")
+                bid = suggested_max_bid(comp_total, settings, costs) if not has_gaps else None
+                # Even provisional comps need human verification of model/condition before bidding.
+                status = "MANUAL_PRICE_CHECK" if bid is not None else "REVIEW"
+                if gallery_errors:
+                    status = "REVIEW"
+                    bid = None
+                statuses[num] = (status, f"{len(images)}/{photo_count} photos; " + " | ".join(pricing))
+                shortlist.append({"Auction": lot["auction"], "Lot": num, "Title": lot["title"],
+                                  "Summary": " | ".join(merged["summaries"]),
+                                  "Why interesting": " | ".join(merged["justifications"]),
+                                  "Photos read": len(images), "Photos discovered": photo_count,
+                                  "Sold-comp subtotal (£)": round(comp_total, 2),
+                                  "Provisional max hammer (£)": "" if bid is None else bid,
+                                  "Bid status": status, "Pricing": " | ".join(pricing), "Link": lot["url"]})
+            except Exception as exc:
+                statuses[num] = ("REVIEW", f"Deep inspection failed: {exc}")
+        for lot in lots:
+            status, reason = statuses.get(lot["lot_number"], ("REVIEW", "Unprocessed"))
+            audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
+                          "Status": status, "Reason": reason, "Link": lot["url"]})
+    write_csv(output / "catalogue_audit.csv", audit, ["Auction", "Lot", "Title", "Status", "Reason", "Link"])
+    shortlist.sort(key=lambda row: (row["Bid status"] != "MANUAL_PRICE_CHECK", -float(row["Sold-comp subtotal (£)"])))
+    write_csv(output / "shortlist.csv", shortlist, ["Auction", "Lot", "Title", "Summary", "Why interesting",
+                 "Photos read", "Photos discovered", "Sold-comp subtotal (£)", "Provisional max hammer (£)",
+                 "Bid status", "Pricing", "Link"])
+    write_csv(output / "pricing_evidence.csv", evidence, ["Auction", "Lot", "Item", "Identification confidence",
+               "Query", "Comp status", "Count", "Median (£)", "Search URL", "Evidence listings JSON"])
+    (output / "scan_summary.json").write_text(json.dumps({"catalogues": summaries, "audited_lots": len(audit),
+                                                           "shortlisted_lots": len(shortlist)}, indent=2), encoding="utf-8")
+    print(f"Done: {len(audit)} audit rows, {len(shortlist)} researched candidates. Outputs: {output}")
+    print("IMPORTANT: No automatically verified bid recommendations. Check sold comps and fee details manually.")
+
+
+if __name__ == "__main__":
+    main()
