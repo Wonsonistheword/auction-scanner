@@ -1,0 +1,21 @@
+{
+  "min_net_profit": 30,
+  "ebay_fee_rate": 0.0,
+  "inbound_cost": 25,
+  "testing_packing_cost": 12,
+  "risk_haircut": 0.20,
+  "auction_premium_incl_vat": null,
+  "platform_fee_rate": null,
+  "max_workers": 6,
+  "max_catalogue_pages": 150,
+  "gemini_model": "gemini-2.5-flash",
+  "min_sold_comps": 3,
+  "wait_between_ai_calls": 1.5,
+  "auction_overrides": {
+    "replace-with-auction-specific-name": {
+      "inbound_cost": 0,
+      "premium": null,
+      "platform_fee_rate": null
+    }
+  }
+}
