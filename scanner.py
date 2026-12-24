@@ -365,4 +365,3 @@ if not df.empty:
 df = df.sort_values(by="MAX HAMMER BID (£)", ascending=False)
 df.to_csv("shortlist.csv", index=False)
 print(f"Done! Found {len(all_winners)} profitable lots. Saved to shortlist.csv.")
-
