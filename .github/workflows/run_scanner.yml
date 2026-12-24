@@ -1,3 +1,4 @@
+
 name: Run Auction Scanner
 
 on:
@@ -8,6 +9,8 @@ on:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,15 +21,19 @@ jobs:
           python-version: '3.11'
 
       - name: Install required libraries
-        run: pip install curl_cffi beautifulsoup4 pandas pillow google-genai requests
+        run: |
+          python -m pip install --upgrade pip
+          pip install curl_cffi beautifulsoup4 pillow google-genai requests
 
-      - name: Run the scanner
+      - name: Test catalogue collection
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python scanner.py
+          PYTHONUNBUFFERED: "1"
+        run: python -u scanner.py --catalogue-only
 
-      - name: Upload Shortlist Spreadsheet
+      - name: Upload scanner results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: auction-shortlist
-          path: shortlist.csv
+          name: auction-scan-results
+          path: scan_output/
+          if-no-files-found: warn
