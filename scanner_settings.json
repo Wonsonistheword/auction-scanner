@@ -8,7 +8,7 @@
   "platform_fee_rate": null,
   "max_workers": 6,
   "max_catalogue_pages": 150,
-  "gemini_model": "gemini-2.5-flash",
+  "gemini_model": "gemini-3.5-flash-lite",
   "min_sold_comps": 3,
   "wait_between_ai_calls": 1.5,
   "auction_overrides": {
