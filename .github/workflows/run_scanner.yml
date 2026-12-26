@@ -1,36 +1,39 @@
-
 name: Run Auction Scanner
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Catalogue audit or controlled Gemini sample'
+        type: choice
+        required: true
+        default: catalogue
+        options:
+          - catalogue
+          - sample20
   schedule:
     - cron: '0 8 * * *'
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
+    timeout-minutes: 25
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Install required libraries
-        run: |
-          python -m pip install --upgrade pip
-          pip install curl_cffi beautifulsoup4 pillow google-genai requests
-
-      - name: Test catalogue collection
-        env:
-          PYTHONUNBUFFERED: "1"
+      - name: Install dependencies
+        run: pip install -r requirements_auction_scanner.txt
+      - name: Catalogue audit (scheduled or manually selected)
+        if: github.event_name == 'schedule' || inputs.mode != 'sample20'
         run: python -u scanner.py --catalogue-only
-
-      - name: Upload scanner results
+      - name: Gemini sample of 20 lots (manual only)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'sample20'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -u scanner.py --sample-lots 20
+      - name: Upload audit and shortlist
         if: always()
         uses: actions/upload-artifact@v4
         with:
