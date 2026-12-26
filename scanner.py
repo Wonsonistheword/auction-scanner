@@ -485,7 +485,10 @@ def main():
     parser.add_argument("--settings", default=str(ROOT / "scanner_settings.json"))
     parser.add_argument("--output", default=str(ROOT / "scan_output"))
     parser.add_argument("--catalogue-only", action="store_true", help="Test catalogue coverage without Gemini")
+    parser.add_argument("--sample-lots", type=int, default=0, help="Inspect only N promising lots after full catalogue audit (0 = all)")
     args = parser.parse_args()
+    if args.sample_lots < 0:
+        parser.error("--sample-lots must be non-negative")
     settings = Settings.load(Path(args.settings))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -509,6 +512,25 @@ def main():
                 audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
                               "Status": "CATALOGUED", "Reason": "Catalogue-only mode", "Link": lot["url"]})
             continue
+        # Sample mode: capture the full catalogue but inspect only the most relevant N lots.
+        # This avoids downloading 589 first photos or making hundreds of Gemini calls.
+        all_catalogued_lots = lots
+        if args.sample_lots:
+            preferred = ("nintendo", "game", "console", "playstation", "xbox", "sega", "camera",
+                         "camcorder", "electronic", "computer", "mixed", "job lot", "bundle", "untested")
+            def sample_priority(lot):
+                title = lot["title"].lower()
+                hits = sum(1 for word in preferred if word in title)
+                lens_penalty = 5 if LENS_ONLY_RE.search(title) and not any(
+                    word in title for word in ("camera", "camcorder", "mixed", "job lot", "bundle")) else 0
+                return (-(hits * 10 - lens_penalty),
+                        int(re.match(r"\d+", lot["lot_number"]).group()) if re.match(r"\d+", lot["lot_number"]) else 999999,
+                        lot["lot_number"])
+            lots = sorted(lots, key=sample_priority)[:args.sample_lots]
+            print(f"SAMPLE MODE: selected {len(lots)} of {len(all_catalogued_lots)} retrieved lots", flush=True)
+            print("Sample lots: " + ", ".join(x["lot_number"] for x in lots), flush=True)
+        else:
+            all_catalogued_lots = lots
         with ThreadPoolExecutor(max_workers=settings.max_workers) as executor:
             first_images = list(executor.map(first_photo, lots))
         candidates: dict[str, tuple[dict, Image.Image | None]] = {}
@@ -539,6 +561,7 @@ def main():
                     candidates[lot["lot_number"]] = (lot, image)
                     statuses[lot["lot_number"]] = ("REVIEW", f"Triage failed: {exc}")
         for num, (lot, _) in candidates.items():
+            print(f"Inspecting lot {num}: downloading gallery", flush=True)
             images, photo_count, gallery_errors = fetch_all_gallery(lot)
             if not images:
                 statuses[num] = ("REVIEW", "No photos readable; " + "; ".join(gallery_errors[:2]))
@@ -547,6 +570,7 @@ def main():
                 # Analyze ALL images in chunks of 6, then consolidate item identifications.
                 partials = []
                 for ix in range(0, len(images), 6):
+                    print(f"Lot {num}: Gemini photos {ix + 1}-{min(ix + 6, len(images))} of {len(images)}", flush=True)
                     partials.append(ai.inspect(lot, images[ix:ix + 6]))
                 merged: dict[str, Any] = dict(items=[], summaries=[], justifications=[], confidences=[])
                 for part in partials:
@@ -598,8 +622,9 @@ def main():
                                   "Bid status": status, "Pricing": " | ".join(pricing), "Link": lot["url"]})
             except Exception as exc:
                 statuses[num] = ("REVIEW", f"Deep inspection failed: {exc}")
-        for lot in lots:
-            status, reason = statuses.get(lot["lot_number"], ("REVIEW", "Unprocessed"))
+        for lot in all_catalogued_lots:
+            fallback = ("NOT_SAMPLED", "Excluded from limited AI sample") if args.sample_lots else ("REVIEW", "Unprocessed")
+            status, reason = statuses.get(lot["lot_number"], fallback)
             audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
                           "Status": status, "Reason": reason, "Link": lot["url"]})
     write_csv(output / "catalogue_audit.csv", audit, ["Auction", "Lot", "Title", "Status", "Reason", "Link"])
@@ -610,7 +635,7 @@ def main():
     write_csv(output / "pricing_evidence.csv", evidence, ["Auction", "Lot", "Item", "Identification confidence",
                "Query", "Comp status", "Count", "Median (£)", "Search URL", "Evidence listings JSON"])
     (output / "scan_summary.json").write_text(json.dumps({"catalogues": summaries, "audited_lots": len(audit),
-                                                           "shortlisted_lots": len(shortlist)}, indent=2), encoding="utf-8")
+                                                           "shortlisted_lots": len(shortlist), "sample_lots_requested": args.sample_lots}, indent=2), encoding="utf-8")
     print(f"Done: {len(audit)} audit rows, {len(shortlist)} researched candidates. Outputs: {output}")
     print("IMPORTANT: No automatically verified bid recommendations. Check sold comps and fee details manually.")
 
