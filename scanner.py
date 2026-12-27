@@ -58,7 +58,7 @@ class Settings:
     platform_fee_rate: float | None = None  # Must be explicitly confirmed incl VAT, if any
     max_workers: int = 6
     max_catalogue_pages: int = 150
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     min_sold_comps: int = 3
     wait_between_ai_calls: float = 1.5
     auction_overrides: dict[str, dict] = field(default_factory=dict)
