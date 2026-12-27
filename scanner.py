@@ -124,41 +124,45 @@ def get_lot_id_from_card(node: Any, link: str) -> str | None:
     return match.group(1).upper() if match else None
 
 
+
 def extract_lots_from_html(html: str, current_url: str, auction_name: str) -> list[dict]:
-    """Find genuine lot cards/links; NEVER fabricate a lot number from position."""
+    """Easy Live detail links only. A numeric pagination button is never a lot."""
     soup = BeautifulSoup(html, "html.parser")
     results: dict[str, dict] = {}
-    # Prefer named lot cards with links, but allow image-based fallback.
     for a in soup.find_all("a", href=True):
         href = urljoin(current_url, a["href"])
-        if not LOT_LINK_RE.search(href) and not clean_lot_number(a.get_text(" ", strip=True)[:90]):
+        u = urlparse(href)
+        if u.netloc.lower() != urlparse(current_url).netloc.lower():
             continue
+        if not re.match(r"^/catalogue/lot/[^/]+/", u.path, re.I):
+            continue
+        href = urlunparse(u._replace(query="", fragment=""))
+        suffix = re.search(r"(?:/lot/|[-/]lot-)(\d+[A-Z]?)/?$", u.path, re.I)
         card = a.find_parent(attrs={"class": re.compile(r"lot|product|item|card", re.I)}) or a.parent
-        if not card:
+        if card is None:
             continue
-        title = card.get_text(" ", strip=True)[:250]
-        num = get_lot_id_from_card(card, href) or clean_lot_number(a.get_text(" ", strip=True))
-        if not num or len(title) < 3:
+        num = (suffix.group(1).upper() if suffix else
+               clean_lot_number(a.get_text(" ", strip=True)) or get_lot_id_from_card(card, href))
+        if not num:
             continue
-        images = [urljoin(current_url, x.get("data-src") or x.get("src") or "") for x in card.find_all("img")]
+        # Find the nearest ancestor with a title for this lot, without merging neighbouring cards.
+        title = " ".join(card.get_text(" ", strip=True).split())
+        anchor_text = " ".join(a.get_text(" ", strip=True).split())
+        if len(anchor_text) > len(title):
+            title = anchor_text
+        images = [urljoin(current_url, x.get("data-src") or x.get("src") or "")
+                  for x in card.find_all("img")]
         images = [x for x in images if urlparse(x).scheme in ("http", "https") and PHOTO_RE.search(x)]
         existing = results.get(num)
-        if existing and len(existing["photo_urls"]) >= len(images):
-            continue
-        results[num] = dict(auction=auction_name, lot_number=num, title=title,
-                            url=href, photo_urls=list(dict.fromkeys(images)))
-    # Fallback: explicit alt='Lot 123...' images in catalogue cards.
-    for img in soup.find_all("img"):
-        num = clean_lot_number(img.get("alt", ""))
-        if not num or num in results:
-            continue
-        node = img.find_parent(attrs={"class": re.compile(r"lot|item|card", re.I)}) or img.parent
-        link = node.find("a", href=True) if node else None
-        url = urljoin(current_url, link["href"]) if link else current_url
-        title = node.get_text(" ", strip=True)[:250] if node else f"Lot {num}"
-        src = img.get("data-src") or img.get("src") or ""
-        results[num] = dict(auction=auction_name, lot_number=num, title=title or f"Lot {num}",
-                            url=url, photo_urls=[urljoin(current_url, src)] if src else [])
+        if existing:
+            if existing["url"] != href:
+                raise ValueError(f"conflicting detail links for lot {num}")
+            existing["photo_urls"] = list(dict.fromkeys(existing["photo_urls"] + images))
+            if len(title) > len(existing["title"]):
+                existing["title"] = title[:250]
+        else:
+            results[num] = dict(auction=auction_name, lot_number=num, title=title[:250] or f"Lot {num}",
+                                url=href, photo_urls=list(dict.fromkeys(images)))
     return list(results.values())
 
 
@@ -190,6 +194,8 @@ def scrape_catalogue(url: str, settings: Settings) -> tuple[list[dict], dict]:
     soup = BeautifulSoup(first, "html.parser")
     heading = soup.find(["h1", "h2", "h4"])
     name = heading.get_text(" ", strip=True)[:100] if heading else urlparse(url).path
+    if name.strip().lower() in ("home", "catalogue", "auction catalogue", ""):
+        name = urlparse(url).path.rstrip("/").split("/")[-1].replace("-", " ")
     claimed = advertised_count(first)
     known_last = maximum_page(first)
     all_lots: dict[str, dict] = {}
@@ -220,7 +226,9 @@ def scrape_catalogue(url: str, settings: Settings) -> tuple[list[dict], dict]:
                 errors.append(f"conflicting URL for lot {lot['lot_number']}")
             all_lots.setdefault(lot["lot_number"], lot)
         print(f"{name}: page {p}, {len(batch)} found, {len(all_lots)} unique")
-        if known_last and p >= known_last:
+        if claimed is not None and len(all_lots) >= claimed and (known_last is None or p >= known_last):
+            break
+        if claimed is None and known_last and p >= known_last:
             break
         time.sleep(.15)
     else:
@@ -233,7 +241,7 @@ def scrape_catalogue(url: str, settings: Settings) -> tuple[list[dict], dict]:
         errors.append("No lots recovered")
     meta = dict(auction=name, url=url, advertised_lots=claimed, captured_lots=len(all_lots),
                 pages_read=pages_read, advertised_pages=known_last, errors=errors,
-                coverage_status="REVIEW" if errors or claimed is None or known_last is None else "COMPLETE")
+                coverage_status="REVIEW" if errors or claimed is None or claimed != len(all_lots) else "COMPLETE")
     return list(all_lots.values()), meta
 
 
@@ -361,81 +369,169 @@ class Gemini:
         prompt = (f"Inspect all {len(images)} attached photographs of auction lot {lot['lot_number']}: "
                   f"{lot['title']}. Identify resale-relevant items one by one, including partial items. "
                   "Do not invent labels or models. Distinguish confidence high/medium/low, "
-                  "whether visible items are devices versus empty boxes or accessories, and condition UNTESTED. "
-                  "Focus on mixed camera/electronics and gaming bundles; lenses alone are low priority. "
+                  "whether visible items are devices versus packaging or accessories, and condition UNTESTED. "
+                  "A printed product image or label on a closed box does NOT prove the device is present. "
+                  "For each item set presence to device_visible, accessory_visible, box_only, or uncertain. "
+                  "For non-electronic collectibles visibly present use collectible_visible. "
+                  "Do not count the same object twice across photos. Avoid low-value accessories or generic cases "
+                  "unless unusually valuable; ignore standalone lenses unless exceptional. "
+                  "Focus on mixed camera/electronics and gaming bundles, camcorders, handhelds and retro computers. "
+                  "Do not assert resale exceeds estimate without verified comps. "
                   "Do NOT claim to know real eBay sold prices: you cannot search eBay in this image call. "
                   "Return JSON object: {\"worth_inspecting\":true,\"category\":\"...\","
                   "\"summary\":\"...\",\"justification\":\"...\",\"confidence\":\"high|medium|low\","
                   "\"items\":[{\"name\":\"...\",\"ebay_query\":\"...\","
-                  "\"identification_confidence\":\"high|medium|low\",\"notes\":\"...\"}]}. "
+                  "\"identification_confidence\":\"high|medium|low\","
+                  "\"presence\":\"device_visible|accessory_visible|collectible_visible|box_only|uncertain\","
+                  "\"notes\":\"...\"}]}. "
                   "If low value set worth_inspecting false and items [].")
         return self.ask(images, prompt)
 
 
-_evidence_cache: dict[str, dict] = {}
+
+_evidence_cache: dict[tuple[str, str, int], dict] = {}
+_ebay_stop_reason: str | None = None
+_ebay_consecutive_errors = 0
 
 
-def ebay_sold_url(query: str) -> str:
-    return "https://www.ebay.co.uk/sch/i.html?" + urlencode({
-        "_nkw": query, "LH_Sold": 1, "LH_Complete": 1, "LH_PrefLoc": 1,
-        "_sop": 13, "LH_ItemCondition": 3000})
+def ebay_sold_url(query: str, condition: str = "parts") -> str:
+    filters = {"_nkw": query, "LH_Sold": 1, "LH_Complete": 1, "LH_PrefLoc": 1, "_sop": 13}
+    if condition == "parts":
+        filters["LH_ItemCondition"] = 7000
+    elif condition == "used":
+        filters["LH_ItemCondition"] = 3000
+    return "https://www.ebay.co.uk/sch/i.html?" + urlencode(filters)
 
 
-def sold_comps(query: str, minimum: int) -> dict:
-    """Return verified-looking visible sold listings with URLs; never invent fallback prices.
-
-    eBay may block/alter markup. In that case status is REVIEW, not a fabricated value.
-    Best-offer-hidden and multi-option listings are excluded.
-    """
-    if query in _evidence_cache:
-        return _evidence_cache[query]
-    result = dict(status="REVIEW", median=None, count=0, listings=[], url=ebay_sold_url(query), query=query)
+def sold_comps(query: str, minimum: int, condition: str = "parts") -> dict:
+    """Unverified candidates only. Stop on access denial instead of bypassing it."""
+    global _ebay_stop_reason, _ebay_consecutive_errors
+    key = (query.strip().casefold(), condition, minimum)
+    if key in _evidence_cache:
+        return _evidence_cache[key]
+    result = dict(status="REVIEW", median=None, count=0, listings=[],
+                  url=ebay_sold_url(query, condition), query=query, condition=condition,
+                  error="", http_status=None)
     if not query.strip():
+        result["error"] = "Empty search query"
+        return result
+    if _ebay_stop_reason:
+        result.update(status="MANUAL_REQUIRED", error=_ebay_stop_reason)
         return result
     try:
-        resp = request(result["url"])
-        soup = BeautifulSoup(resp.text, "html.parser")
-        text = soup.get_text(" ", strip=True).lower()
-        if any(x in text for x in ("verify you are a human", "captcha", "pardon our interruption")):
-            result["status"] = "BLOCKED"
+        # No proxy rotation, CAPTCHA solving, or browser impersonation for eBay.
+        resp = http.get(result["url"], timeout=15,
+                        headers={"User-Agent": "AuctionAudit/1.1 (sold-price research)"})
+        result["http_status"] = resp.status_code
+        if resp.status_code in (401, 403, 429):
+            _ebay_stop_reason = f"eBay HTTP {resp.status_code}: automatic pricing stopped for this run"
+            result.update(status="BLOCKED", error=_ebay_stop_reason)
         else:
-            for card in soup.select("li.s-item"):
-                title_tag = card.select_one(".s-item__title")
-                price_tag = card.select_one(".s-item__price")
-                anchor = card.select_one("a.s-item__link[href]")
-                if not title_tag or not price_tag or not anchor:
-                    continue
-                title = title_tag.get_text(" ", strip=True)
-                price_txt = price_tag.get_text(" ", strip=True)
-                card_txt = card.get_text(" ", strip=True)
-                if "shop on ebay" in title.lower() or "best offer accepted" in card_txt.lower():
-                    continue
-                if re.search(r"\bto\b|\d\s*[-–]\s*£", price_txt, re.I):
-                    continue
-                m = re.fullmatch(r"£\s*([\d,]+(?:\.\d{1,2})?)", price_txt)
-                if not m:
-                    continue
-                price = float(m.group(1).replace(",", ""))
-                if not (3 <= price <= 5000):
-                    continue
-                link = anchor["href"]
-                if not link.startswith("http"):
-                    continue
-                # Key limitation: visible HTML does not prove exact model/working condition.
-                # Listing title and URL are retained for manual validation.
-                result["listings"].append(dict(title=title, price=price, url=link))
-                if len(result["listings"]) >= 12:
-                    break
-            result["count"] = len(result["listings"])
-            if result["count"] >= minimum:
-                result["median"] = round(statistics.median(x["price"] for x in result["listings"]), 2)
-                result["status"] = "PROVISIONAL"  # always check comparable models manually
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
+            page_text = soup.get_text(" ", strip=True).lower()
+            if any(x in page_text for x in ("verify you are a human", "captcha", "pardon our interruption",
+                                          "access denied", "checking your browser", "security measure")):
+                _ebay_stop_reason = "eBay challenge page: automatic pricing stopped for this run"
+                result.update(status="BLOCKED", error=_ebay_stop_reason)
             else:
-                result["status"] = "INSUFFICIENT"
+                seen = set()
+                cards = soup.select("li.s-item, li.s-card")
+                for card in cards:
+                    title_tag = card.select_one(".s-item__title, .s-card__title")
+                    price_tag = card.select_one(".s-item__price, .s-card__price")
+                    anchor = card.select_one("a.s-item__link[href], a.s-card__link[href]")
+                    if not title_tag or not price_tag or not anchor:
+                        continue
+                    title = title_tag.get_text(" ", strip=True)
+                    price_txt = price_tag.get_text(" ", strip=True)
+                    card_txt = card.get_text(" ", strip=True)
+                    # A date-marked sold row, not just a completed or promoted listing.
+                    sold = re.search(r"\bSold\s+(\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{4})?)\b", card_txt, re.I)
+                    if not sold or "shop on ebay" in title.lower() or "best offer" in card_txt.lower():
+                        continue
+                    m = re.fullmatch(r"£\s*([\d,]+(?:\.\d{1,2})?)", price_txt)
+                    link = urljoin(result["url"], anchor["href"])
+                    item_id = re.search(r"/itm/(?:[^/?]+/)?(\d{9,15})(?:[/?#]|$)", link)
+                    if not m or not item_id or item_id.group(1) in seen:
+                        continue
+                    if urlparse(link).hostname not in ("www.ebay.co.uk", "ebay.co.uk"):
+                        continue
+                    price = float(m.group(1).replace(",", ""))
+                    if not 3 <= price <= 5000:
+                        continue
+                    # Retain explicitly displayed condition, and require parts/repair wording for parts search.
+                    if condition == "parts" and not re.search(r"parts\s+or\s+not\s+working|spares\s*(?:or|and|&)\s*repairs?|for\s+parts", card_txt, re.I):
+                        continue
+                    seen.add(item_id.group(1))
+                    result["listings"].append(dict(title=title, price=price, url=link, sold_date=sold.group(1)))
+                    if len(result["listings"]) >= 12:
+                        break
+                result["count"] = len(result["listings"])
+                if result["count"] >= minimum:
+                    result.update(median=round(statistics.median(x["price"] for x in result["listings"]), 2),
+                                  status="PROVISIONAL")
+                elif not cards and not any(x in page_text for x in ("no results", "0 results", "no exact matches")):
+                    result.update(status="ERROR", error="HTTP 200 but no recognised listing cards; markup or response needs review")
+                else:
+                    result.update(status="INSUFFICIENT", error="Too few explicit sold listings matching condition")
     except Exception as exc:
-        result["status"] = "ERROR"
-        result["error"] = str(exc)
-    _evidence_cache[query] = result
+        result.update(status="ERROR", error=f"{type(exc).__name__}: {exc}")
+    if result["status"] == "ERROR":
+        _ebay_consecutive_errors += 1
+        if _ebay_consecutive_errors >= 3:
+            _ebay_stop_reason = "Three consecutive pricing errors; check diagnostics before retrying"
+    else:
+        _ebay_consecutive_errors = 0
+    if result["error"]:
+        print(f"eBay {result['status']} [{query}]: {result['error']}", flush=True)
+    _evidence_cache[key] = result
+    return result
+
+
+def priority_profile(lot: dict) -> tuple[str, int]:
+    title = lot["title"].lower()
+    def has(pattern):
+        return bool(re.search(pattern, title, re.I))
+    mixed = has(r"\b(job\s*lot|mixed|assorted|bundle|box(?:es)? of|collection|various|untested|clearance)\b")
+    if has(r"\b(nintendo|game\s*boy|gameboy|\bds\s*lite|psp|vita|playstation|xbox|sega|wii|console|video games?|gaming)\b"):
+        category, score = "gaming", 90
+    elif has(r"\b(amstrad|spectrum|atari|commodore|amiga|computer|laptop|macbook)\b"):
+        category, score = "computing", 84
+    elif has(r"\b(camcorder|handycam|digital camera|digital8|hi8|minidv|video camera)\b"):
+        category, score = "digital_video", 85
+    elif has(r"\b(electrical|electronics?|tech|electronic equipment)\b"):
+        category, score = "mixed_electronics", 78
+    elif has(r"\b(camera|cameras|photographic|photography)\b"):
+        category, score = "camera", 62
+        if has(r"\b(brownie|box camera|vintage cameras?)\b"):
+            score -= 18
+    elif has(r"\b(collectables?|collectibles?|toys?|figures?|lego|trains?|box sets?)\b"):
+        category, score = "collectibles", 48
+    elif mixed:
+        category, score = "mixed_unknown", 45
+    else:
+        category, score = "other", 0
+    if mixed:
+        score += 15
+    if LENS_ONLY_RE.search(title) and not has(r"\b(camera|cameras|camcorder|camcorders|console|game)\b"):
+        category, score = "lens", -30
+    return category, score
+
+
+def select_sample(lots: list[dict], count: int) -> list[dict]:
+    """Round robin across relevant categories, not twenty near-identical camera lots."""
+    groups: dict[str, list[dict]] = {}
+    for lot in sorted(lots, key=lambda x: (-priority_profile(x)[1], int(re.match(r"\d+", x["lot_number"]).group()), x["lot_number"])):
+        groups.setdefault(priority_profile(lot)[0], []).append(lot)
+    primary = [g for g in groups if g not in ("other", "lens")]
+    fallback = [g for g in groups if g not in primary]
+    result = []
+    for categories in (primary, fallback):
+        while len(result) < count and any(groups[g] for g in categories):
+            for g in categories:
+                if groups[g] and len(result) < count:
+                    result.append(groups[g].pop(0))
     return result
 
 
@@ -486,12 +582,18 @@ def main():
     parser.add_argument("--output", default=str(ROOT / "scan_output"))
     parser.add_argument("--catalogue-only", action="store_true", help="Test catalogue coverage without Gemini")
     parser.add_argument("--sample-lots", type=int, default=0, help="Inspect only N promising lots after full catalogue audit (0 = all)")
+    parser.add_argument("--pricing-test", metavar="QUERY", help="Test one UK sold search only; no auction or Gemini calls")
     args = parser.parse_args()
     if args.sample_lots < 0:
         parser.error("--sample-lots must be non-negative")
     settings = Settings.load(Path(args.settings))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
+    if args.pricing_test:
+        result = sold_comps(args.pricing_test, settings.min_sold_comps, "parts")
+        (output / "pricing_test.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
+        return
     urls = load_urls(Path(args.urls))
     ai = None if args.catalogue_only else Gemini(settings)
     audit: list[dict] = []
@@ -516,17 +618,7 @@ def main():
         # This avoids downloading 589 first photos or making hundreds of Gemini calls.
         all_catalogued_lots = lots
         if args.sample_lots:
-            preferred = ("nintendo", "game", "console", "playstation", "xbox", "sega", "camera",
-                         "camcorder", "electronic", "computer", "mixed", "job lot", "bundle", "untested")
-            def sample_priority(lot):
-                title = lot["title"].lower()
-                hits = sum(1 for word in preferred if word in title)
-                lens_penalty = 5 if LENS_ONLY_RE.search(title) and not any(
-                    word in title for word in ("camera", "camcorder", "mixed", "job lot", "bundle")) else 0
-                return (-(hits * 10 - lens_penalty),
-                        int(re.match(r"\d+", lot["lot_number"]).group()) if re.match(r"\d+", lot["lot_number"]) else 999999,
-                        lot["lot_number"])
-            lots = sorted(lots, key=sample_priority)[:args.sample_lots]
+            lots = select_sample(lots, args.sample_lots)
             print(f"SAMPLE MODE: selected {len(lots)} of {len(all_catalogued_lots)} retrieved lots", flush=True)
             print("Sample lots: " + ", ".join(x["lot_number"] for x in lots), flush=True)
         else:
@@ -574,9 +666,9 @@ def main():
                     partials.append(ai.inspect(lot, images[ix:ix + 6]))
                 merged: dict[str, Any] = dict(items=[], summaries=[], justifications=[], confidences=[])
                 for part in partials:
-                    if not isinstance(part, dict):
-                        continue
-                    merged["items"].extend(part.get("items", []))
+                    if not isinstance(part, dict) or not isinstance(part.get("items"), list):
+                        raise ValueError("Unexpected detailed AI response; manual review required")
+                    merged["items"].extend(part["items"])
                     merged["summaries"].append(str(part.get("summary", "")))
                     merged["justifications"].append(str(part.get("justification", "")))
                     merged["confidences"].append(str(part.get("confidence", "low")))
@@ -595,12 +687,23 @@ def main():
                 pricing = []
                 for item in unique.values():
                     query = str(item.get("ebay_query") or item.get("name") or "")
-                    comp = sold_comps(query, settings.min_sold_comps)
+                    presence = str(item.get("presence", "uncertain")).lower()
+                    condition = "parts" if presence == "device_visible" else "all"
+                    if presence not in ("device_visible", "accessory_visible", "collectible_visible"):
+                        comp = dict(status="PRESENCE_UNCONFIRMED", count=0, median=None, listings=[],
+                                    url=ebay_sold_url(query, "parts"), error="Packaging or unclear presence; do not value as device",
+                                    http_status=None)
+                    else:
+                        comp = sold_comps(query, settings.min_sold_comps, condition)
                     evidence.append({"Auction": lot["auction"], "Lot": num, "Item": item.get("name", ""),
                                      "Identification confidence": item.get("identification_confidence", "low"),
                                      "Query": query, "Comp status": comp["status"], "Count": comp["count"],
                                      "Median (£)": comp["median"] or "", "Search URL": comp["url"],
-                                     "Evidence listings JSON": json.dumps(comp["listings"], ensure_ascii=False)})
+                                     "Evidence listings JSON": json.dumps(comp["listings"], ensure_ascii=False),
+                                     "Presence": presence, "Condition basis": condition,
+                                     "HTTP status": comp.get("http_status") or "",
+                                     "Error": comp.get("error", ""),
+                                     "Used comparison URL": ebay_sold_url(query, "used") if presence == "device_visible" else ""})
                     if comp["status"] != "PROVISIONAL" or str(item.get("identification_confidence", "low")).lower() != "high":
                         has_gaps = True
                     else:
@@ -617,9 +720,10 @@ def main():
                                   "Summary": " | ".join(merged["summaries"]),
                                   "Why interesting": " | ".join(merged["justifications"]),
                                   "Photos read": len(images), "Photos discovered": photo_count,
-                                  "Sold-comp subtotal (£)": round(comp_total, 2),
+                                  "Sold-comp subtotal (£)": round(comp_total, 2) if comp_total > 0 else "",
                                   "Provisional max hammer (£)": "" if bid is None else bid,
-                                  "Bid status": status, "Pricing": " | ".join(pricing), "Link": lot["url"]})
+                                  "Bid status": status, "Pricing": " | ".join(pricing), "Link": lot["url"],
+                                  "Category": priority_profile(lot)[0], "Priority": priority_profile(lot)[1]})
             except Exception as exc:
                 statuses[num] = ("REVIEW", f"Deep inspection failed: {exc}")
         for lot in all_catalogued_lots:
@@ -628,14 +732,17 @@ def main():
             audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
                           "Status": status, "Reason": reason, "Link": lot["url"]})
     write_csv(output / "catalogue_audit.csv", audit, ["Auction", "Lot", "Title", "Status", "Reason", "Link"])
-    shortlist.sort(key=lambda row: (row["Bid status"] != "MANUAL_PRICE_CHECK", -float(row["Sold-comp subtotal (£)"])))
+    shortlist.sort(key=lambda row: (row["Bid status"] != "MANUAL_PRICE_CHECK",
+                                    -float(row["Sold-comp subtotal (£)"] or 0), -row["Priority"]))
     write_csv(output / "shortlist.csv", shortlist, ["Auction", "Lot", "Title", "Summary", "Why interesting",
                  "Photos read", "Photos discovered", "Sold-comp subtotal (£)", "Provisional max hammer (£)",
-                 "Bid status", "Pricing", "Link"])
+                 "Bid status", "Pricing", "Link", "Category", "Priority"])
     write_csv(output / "pricing_evidence.csv", evidence, ["Auction", "Lot", "Item", "Identification confidence",
-               "Query", "Comp status", "Count", "Median (£)", "Search URL", "Evidence listings JSON"])
+               "Query", "Comp status", "Count", "Median (£)", "Search URL", "Evidence listings JSON",
+               "Presence", "Condition basis", "HTTP status", "Error", "Used comparison URL"])
     (output / "scan_summary.json").write_text(json.dumps({"catalogues": summaries, "audited_lots": len(audit),
-                                                           "shortlisted_lots": len(shortlist), "sample_lots_requested": args.sample_lots}, indent=2), encoding="utf-8")
+                                                           "shortlisted_lots": len(shortlist), "sample_lots_requested": args.sample_lots,
+                                                           "pricing_stop_reason": _ebay_stop_reason}, indent=2), encoding="utf-8")
     print(f"Done: {len(audit)} audit rows, {len(shortlist)} researched candidates. Outputs: {output}")
     print("IMPORTANT: No automatically verified bid recommendations. Check sold comps and fee details manually.")
 
