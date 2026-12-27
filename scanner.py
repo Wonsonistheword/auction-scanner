@@ -611,8 +611,20 @@ def main():
         costs = get_auction_costs(meta, settings)
         if args.catalogue_only:
             for lot in lots:
+                category, score = priority_profile(lot)
+                candidate = score > 0
+                reason = f"Title-only triage: {category}; score {score}"
                 audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
-                              "Status": "CATALOGUED", "Reason": "Catalogue-only mode", "Link": lot["url"]})
+                              "Status": "CANDIDATE" if candidate else "CATALOGUED",
+                              "Reason": reason, "Link": lot["url"]})
+                if candidate:
+                    shortlist.append({"Auction": lot["auction"], "Lot": lot["lot_number"],
+                                      "Title": lot["title"], "Summary": "Preliminary title match",
+                                      "Why interesting": reason, "Photos read": 0,
+                                      "Photos discovered": len(lot.get("photo_urls", [])),
+                                      "Sold-comp subtotal (£)": "", "Provisional max hammer (£)": "",
+                                      "Bid status": "TITLE_ONLY", "Pricing": "Not researched",
+                                      "Link": lot["url"], "Category": category, "Priority": score})
             continue
         # Sample mode: capture the full catalogue but inspect only the most relevant N lots.
         # This avoids downloading 589 first photos or making hundreds of Gemini calls.
