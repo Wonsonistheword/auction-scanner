@@ -63,13 +63,14 @@ jobs:
       - name: eBay UK sold pricing test
         if: inputs.mode == 'pricing_test'
         env:
+          COMPS_API_KEY: ${{ secrets.COMPS_API_KEY }}
           PRICING_QUERY: ${{ inputs.pricing_query }}
         run: python -u scanner.py --pricing-test "$PRICING_QUERY"
 
       - name: Full catalogue and image scan
         if: inputs.mode == 'full_scan'
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        COMPS_API_KEY: ${{ secrets.COMPS_API_KEY }}
         run: python -u scanner.py
 
       - name: Upload audit and shortlist
