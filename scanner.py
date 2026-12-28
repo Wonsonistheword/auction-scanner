@@ -404,87 +404,83 @@ def ebay_sold_url(query: str, condition: str = "parts") -> str:
 
 
 def sold_comps(query: str, minimum: int, condition: str = "parts") -> dict:
-    """Unverified candidates only. Stop on access denial instead of bypassing it."""
-    global _ebay_stop_reason, _ebay_consecutive_errors
+    """CompsAPI UK-marketplace candidates; no verified seller location/condition."""
+    global _ebay_stop_reason
     key = (query.strip().casefold(), condition, minimum)
     if key in _evidence_cache:
         return _evidence_cache[key]
-    result = dict(status="REVIEW", median=None, count=0, listings=[],
+    result = dict(status="REVIEW", median=None, count=0, listings=[], rejected=[],
                   url=ebay_sold_url(query, condition), query=query, condition=condition,
                   error="", http_status=None)
-    if not query.strip():
-        result["error"] = "Empty search query"
+    api_key = os.environ.get("COMPS_API_KEY", "").strip()
+    if not api_key or _ebay_stop_reason:
+        result.update(status="MANUAL_REQUIRED", error=_ebay_stop_reason or "COMPS_API_KEY missing")
         return result
-    if _ebay_stop_reason:
-        result.update(status="MANUAL_REQUIRED", error=_ebay_stop_reason)
+    if not query.strip():
+        result["error"] = "Empty query"
+        return result
+    # Cap uncached requests per run to protect the free allowance.
+    if len(_evidence_cache) >= 20:
+        result.update(status="MANUAL_REQUIRED", error="20-search per-run safety cap reached")
         return result
     try:
-        # No proxy rotation, CAPTCHA solving, or browser impersonation for eBay.
-        resp = http.get(result["url"], timeout=15,
-                        headers={"User-Agent": "AuctionAudit/1.1 (sold-price research)"})
+        resp = http.get("https://api.compsapi.com/v1/sold", timeout=25,
+                        headers={"Authorization": "Bearer " + api_key},
+                        params={"q": query, "site": "UK", "days": 90,
+                                "native_price": 1, "size": 20, "best_offer": 1})
         result["http_status"] = resp.status_code
-        if resp.status_code in (401, 403, 429):
-            _ebay_stop_reason = f"eBay HTTP {resp.status_code}: automatic pricing stopped for this run"
+        if resp.status_code in (401, 403, 429, 402):
+            _ebay_stop_reason = f"CompsAPI HTTP {resp.status_code}; pricing stopped"
             result.update(status="BLOCKED", error=_ebay_stop_reason)
         else:
             resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "html.parser")
-            page_text = soup.get_text(" ", strip=True).lower()
-            if any(x in page_text for x in ("verify you are a human", "captcha", "pardon our interruption",
-                                          "access denied", "checking your browser", "security measure")):
-                _ebay_stop_reason = "eBay challenge page: automatic pricing stopped for this run"
-                result.update(status="BLOCKED", error=_ebay_stop_reason)
+            items = resp.json().get("items")
+            if not isinstance(items, list):
+                raise ValueError("Missing items array")
+            generic = {"digital", "camera", "camcorder", "video", "console", "handheld", "compact", "body", "with", "and", "film", "slr"}
+            tokens = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if t not in generic]
+            seen = set()
+            for item in items:
+                title = str(item.get("title", ""))
+                t = title.lower()
+                ident = str(item.get("item_id", ""))
+                reason = ""
+                price = item.get("native_price")
+                untested = bool(re.search(r"\buntested\b|\bnot tested\b", t))
+                damaged = bool(re.search(r"cracked|broken|faulty|not working|spares|for parts|repair|damaged", t))
+                working = bool(re.search(r"tested\s*(?:&|and)\s*working|\bfully working\b|\bgood working order\b", t))
+                if item.get("native_currency") != "GBP" or item.get("us_sale") is not False:
+                    reason = "Not GBP/non-US evidence"
+                elif not ident.isdigit() or ident in seen or not item.get("last_sold"):
+                    reason = "Missing/duplicate sale identity or date"
+                elif not tokens or not all(re.search(r"\b" + re.escape(token) + r"\b", t) for token in tokens):
+                    reason = "Query token mismatch"
+                elif re.search(r"\b(?:job\s*lot|bundle of|lot of|inc\b|x\s*[2-9]\d*|for use with|compatible with|replacement|charger only|case only|battery only|manual only)\b", t):
+                    reason = "Possible bundle or accessory"
+                elif re.search(r"\b(?:brand new|new|sealed|unused)\b", t):
+                    reason = "New condition"
+                elif condition == "parts" and (not untested or damaged or working):
+                    reason = "Not explicitly untested without stated damage"
+                elif condition == "used" and (not working or damaged or untested):
+                    reason = "Not explicitly working"
+                elif condition == "all" and (damaged or untested):
+                    reason = "Damaged or untested"
+                elif not isinstance(price, (int, float)) or not math.isfinite(price) or not 3 <= price <= 5000:
+                    reason = "Invalid GBP price"
+                if reason:
+                    result["rejected"].append(dict(title=title, price=price, reason=reason, url=item.get("url")))
+                    continue
+                seen.add(ident)
+                result["listings"].append(dict(title=title, price=price, url=item.get("url"),
+                                               sold_date=item["last_sold"], item_id=ident,
+                                               condition_basis="title only", marketplace="UK requested; seller location unverified"))
+            result["count"] = len(result["listings"])
+            if result["count"] >= minimum:
+                result.update(status="PROVISIONAL", median=round(statistics.median(x["price"] for x in result["listings"]), 2))
             else:
-                seen = set()
-                cards = soup.select("li.s-item, li.s-card")
-                for card in cards:
-                    title_tag = card.select_one(".s-item__title, .s-card__title")
-                    price_tag = card.select_one(".s-item__price, .s-card__price")
-                    anchor = card.select_one("a.s-item__link[href], a.s-card__link[href]")
-                    if not title_tag or not price_tag or not anchor:
-                        continue
-                    title = title_tag.get_text(" ", strip=True)
-                    price_txt = price_tag.get_text(" ", strip=True)
-                    card_txt = card.get_text(" ", strip=True)
-                    # A date-marked sold row, not just a completed or promoted listing.
-                    sold = re.search(r"\bSold\s+(\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{4})?)\b", card_txt, re.I)
-                    if not sold or "shop on ebay" in title.lower() or "best offer" in card_txt.lower():
-                        continue
-                    m = re.fullmatch(r"£\s*([\d,]+(?:\.\d{1,2})?)", price_txt)
-                    link = urljoin(result["url"], anchor["href"])
-                    item_id = re.search(r"/itm/(?:[^/?]+/)?(\d{9,15})(?:[/?#]|$)", link)
-                    if not m or not item_id or item_id.group(1) in seen:
-                        continue
-                    if urlparse(link).hostname not in ("www.ebay.co.uk", "ebay.co.uk"):
-                        continue
-                    price = float(m.group(1).replace(",", ""))
-                    if not 3 <= price <= 5000:
-                        continue
-                    # Retain explicitly displayed condition, and require parts/repair wording for parts search.
-                    if condition == "parts" and not re.search(r"parts\s+or\s+not\s+working|spares\s*(?:or|and|&)\s*repairs?|for\s+parts", card_txt, re.I):
-                        continue
-                    seen.add(item_id.group(1))
-                    result["listings"].append(dict(title=title, price=price, url=link, sold_date=sold.group(1)))
-                    if len(result["listings"]) >= 12:
-                        break
-                result["count"] = len(result["listings"])
-                if result["count"] >= minimum:
-                    result.update(median=round(statistics.median(x["price"] for x in result["listings"]), 2),
-                                  status="PROVISIONAL")
-                elif not cards and not any(x in page_text for x in ("no results", "0 results", "no exact matches")):
-                    result.update(status="ERROR", error="HTTP 200 but no recognised listing cards; markup or response needs review")
-                else:
-                    result.update(status="INSUFFICIENT", error="Too few explicit sold listings matching condition")
+                result.update(status="INSUFFICIENT", error="Too few condition-matched candidates; manual review required")
     except Exception as exc:
-        result.update(status="ERROR", error=f"{type(exc).__name__}: {exc}")
-    if result["status"] == "ERROR":
-        _ebay_consecutive_errors += 1
-        if _ebay_consecutive_errors >= 3:
-            _ebay_stop_reason = "Three consecutive pricing errors; check diagnostics before retrying"
-    else:
-        _ebay_consecutive_errors = 0
-    if result["error"]:
-        print(f"eBay {result['status']} [{query}]: {result['error']}", flush=True)
+        result.update(status="ERROR", error=f"CompsAPI request/parse failed: {type(exc).__name__}")
     _evidence_cache[key] = result
     return result
 
