@@ -583,14 +583,19 @@ def main():
     parser.add_argument("--catalogue-only", action="store_true", help="Test catalogue coverage without Gemini")
     parser.add_argument("--sample-lots", type=int, default=0, help="Inspect only N promising lots after full catalogue audit (0 = all)")
     parser.add_argument("--pricing-test", metavar="QUERY", help="Test one UK sold search only; no auction or Gemini calls")
+    parser.add_argument("--lots", default="", help="Comma-separated lot numbers for full photo inspection")
+    parser.add_argument("--pricing-condition", choices=["parts", "used", "all"], default="parts")
     args = parser.parse_args()
+    requested = {x.strip().upper() for x in args.lots.split(",") if x.strip()}
+    if requested and (args.catalogue_only or args.sample_lots):
+        parser.error("--lots requires full analysis and cannot be combined with --sample-lots")
     if args.sample_lots < 0:
         parser.error("--sample-lots must be non-negative")
     settings = Settings.load(Path(args.settings))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     if args.pricing_test:
-        result = sold_comps(args.pricing_test, settings.min_sold_comps, "parts")
+        result = sold_comps(args.pricing_test, settings.min_sold_comps, args.pricing_condition)
         (output / "pricing_test.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
         return
@@ -629,7 +634,11 @@ def main():
         # Sample mode: capture the full catalogue but inspect only the most relevant N lots.
         # This avoids downloading 589 first photos or making hundreds of Gemini calls.
         all_catalogued_lots = lots
-        if args.sample_lots:
+        if requested:
+            lots = [lot for lot in lots if lot["lot_number"] in requested]
+            meta["requested_lots_missing"] = sorted(requested - {lot["lot_number"] for lot in lots})
+            print(f"Targeted inspection: {len(lots)} lots; missing: {meta['requested_lots_missing']}", flush=True)
+        elif args.sample_lots:
             lots = select_sample(lots, args.sample_lots)
             print(f"SAMPLE MODE: selected {len(lots)} of {len(all_catalogued_lots)} retrieved lots", flush=True)
             print("Sample lots: " + ", ".join(x["lot_number"] for x in lots), flush=True)
@@ -642,7 +651,10 @@ def main():
         statuses: dict[str, tuple[str, str]] = {}
         for lot, image in zip(lots, first_images):
             number = lot["lot_number"]
-            if image is None:
+            if requested:
+                candidates[number] = (lot, image)
+                statuses[number] = ("CANDIDATE", "Explicitly selected for full gallery inspection")
+            elif image is None:
                 statuses[number] = ("REVIEW", "No readable overview photo")
                 candidates[number] = (lot, image)  # gallery may still contain images
             elif any(k in lot["title"].lower() for k in SLEEPER):
@@ -668,7 +680,7 @@ def main():
             print(f"Inspecting lot {num}: downloading gallery", flush=True)
             images, photo_count, gallery_errors = fetch_all_gallery(lot)
             if not images:
-                statuses[num] = ("REVIEW", "No photos readable; " + "; ".join(gallery_errors[:2]))
+                statuses[num] = ("REVIEW", f"No photos readable; {photo_count} discovered; " + "; ".join(gallery_errors[:2]))
                 continue
             try:
                 # Analyze ALL images in chunks of 6, then consolidate item identifications.
@@ -739,7 +751,7 @@ def main():
             except Exception as exc:
                 statuses[num] = ("REVIEW", f"Deep inspection failed: {exc}")
         for lot in all_catalogued_lots:
-            fallback = ("NOT_SAMPLED", "Excluded from limited AI sample") if args.sample_lots else ("REVIEW", "Unprocessed")
+            fallback = ("NOT_SAMPLED", "Excluded from limited AI sample") if args.sample_lots or requested else ("REVIEW", "Unprocessed")
             status, reason = statuses.get(lot["lot_number"], fallback)
             audit.append({"Auction": lot["auction"], "Lot": lot["lot_number"], "Title": lot["title"],
                           "Status": status, "Reason": reason, "Link": lot["url"]})
@@ -754,7 +766,7 @@ def main():
                "Presence", "Condition basis", "HTTP status", "Error", "Used comparison URL"])
     (output / "scan_summary.json").write_text(json.dumps({"catalogues": summaries, "audited_lots": len(audit),
                                                            "shortlisted_lots": len(shortlist), "sample_lots_requested": args.sample_lots,
-                                                           "pricing_stop_reason": _ebay_stop_reason}, indent=2), encoding="utf-8")
+                                                           "requested_lots": sorted(requested), "pricing_stop_reason": _ebay_stop_reason}, indent=2), encoding="utf-8")
     print(f"Done: {len(audit)} audit rows, {len(shortlist)} researched candidates. Outputs: {output}")
     print("IMPORTANT: No automatically verified bid recommendations. Check sold comps and fee details manually.")
 
