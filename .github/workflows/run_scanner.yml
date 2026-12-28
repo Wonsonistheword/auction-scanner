@@ -25,6 +25,7 @@ on:
         type: string
         required: false
         default: 'Canon IXUS 105'
+
   schedule:
     - cron: '0 8 * * *'
 
@@ -32,6 +33,10 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      COMPS_API_KEY: ${{ secrets.COMPS_API_KEY }}
 
     steps:
       - uses: actions/checkout@v4
@@ -49,28 +54,22 @@ jobs:
 
       - name: Gemini sample of 20 lots
         if: inputs.mode == 'sample20'
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python -u scanner.py --sample-lots 20
 
       - name: Inspect specific lots
         if: inputs.mode == 'specific_lots'
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LOT_NUMBERS: ${{ inputs.lots }}
         run: python -u scanner.py --lots "$LOT_NUMBERS"
 
       - name: eBay UK sold pricing test
         if: inputs.mode == 'pricing_test'
         env:
-          COMPS_API_KEY: ${{ secrets.COMPS_API_KEY }}
           PRICING_QUERY: ${{ inputs.pricing_query }}
         run: python -u scanner.py --pricing-test "$PRICING_QUERY"
 
       - name: Full catalogue and image scan
         if: inputs.mode == 'full_scan'
-        env:
-        COMPS_API_KEY: ${{ secrets.COMPS_API_KEY }}
         run: python -u scanner.py
 
       - name: Upload audit and shortlist
