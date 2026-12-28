@@ -406,12 +406,14 @@ def ebay_sold_url(query: str, condition: str = "parts") -> str:
 def sold_comps(query: str, minimum: int, condition: str = "parts") -> dict:
     """CompsAPI UK-marketplace candidates; no verified seller location/condition."""
     global _ebay_stop_reason
-    key = (query.strip().casefold(), condition, minimum)
+    query = re.sub(r"\b(?:digital|film|compact|camera|camcorder|video|slr)\b", "", query, flags=re.I)
+    query = " ".join(query.split())
+    key = (query.casefold(), condition, minimum)
     if key in _evidence_cache:
         return _evidence_cache[key]
     result = dict(status="REVIEW", median=None, count=0, listings=[], rejected=[],
                   url=ebay_sold_url(query, condition), query=query, condition=condition,
-                  error="", http_status=None)
+                  error="", http_status=None, working_listings=[], working_median=None, confidence="none")
     api_key = os.environ.get("COMPS_API_KEY", "").strip()
     if not api_key or _ebay_stop_reason:
         result.update(status="MANUAL_REQUIRED", error=_ebay_stop_reason or "COMPS_API_KEY missing")
@@ -455,10 +457,16 @@ def sold_comps(query: str, minimum: int, condition: str = "parts") -> dict:
                     reason = "Missing/duplicate sale identity or date"
                 elif not tokens or not all(re.search(r"\b" + re.escape(token) + r"\b", t) for token in tokens):
                     reason = "Query token mismatch"
-                elif re.search(r"\b(?:job\s*lot|bundle of|lot of|inc\b|x\s*[2-9]\d*|for use with|compatible with|replacement|charger only|case only|battery only|manual only)\b", t):
+                elif re.search(r"\b(?:job\s*lot|bundle of|lot of|inc\b|collection of|[2-9]\d*\s+(?:\w+\s+){0,3}(?:cameras|camcorders|consoles|bodies)|(?:two|three|four|five|six|seven|eight|nine|ten)\s+(?:\w+\s+){0,3}(?:cameras|camcorders|consoles|bodies)|x\s*[2-9]\d*|for use with|compatible with|replacement|charger only|case only|battery only|manual only)\b", t):
                     reason = "Possible bundle or accessory"
                 elif re.search(r"\b(?:brand new|new|sealed|unused)\b", t):
                     reason = "New condition"
+                elif not isinstance(price, (int, float)) or not math.isfinite(price) or not 3 <= price <= 5000:
+                    reason = "Invalid GBP price"
+                elif working and not damaged and not untested and condition == "parts":
+                    seen.add(ident)
+                    result["working_listings"].append(dict(title=title, price=price, url=item.get("url"), sold_date=item["last_sold"], item_id=ident))
+                    continue
                 elif condition == "parts" and (not untested or damaged or working):
                     reason = "Not explicitly untested without stated damage"
                 elif condition == "used" and (not working or damaged or untested):
@@ -475,10 +483,15 @@ def sold_comps(query: str, minimum: int, condition: str = "parts") -> dict:
                                                sold_date=item["last_sold"], item_id=ident,
                                                condition_basis="title only", marketplace="UK requested; seller location unverified"))
             result["count"] = len(result["listings"])
+            if result["working_listings"]:
+                result["working_median"] = round(statistics.median(x["price"] for x in result["working_listings"]), 2)
             if result["count"] >= minimum:
                 result.update(status="PROVISIONAL", median=round(statistics.median(x["price"] for x in result["listings"]), 2))
+                result["confidence"] = "stronger"
+            elif result["count"]:
+                result.update(status="LOW_CONFIDENCE", confidence="low", median=round(statistics.median(x["price"] for x in result["listings"]), 2), error="Too few comparable sales for automatic bid; manual review required")
             else:
-                result.update(status="INSUFFICIENT", error="Too few condition-matched candidates; manual review required")
+                result.update(status="INSUFFICIENT", error="No condition-matched candidates; manual review required")
     except Exception as exc:
         result.update(status="ERROR", error=f"CompsAPI request/parse failed: {type(exc).__name__}")
     _evidence_cache[key] = result
@@ -713,11 +726,13 @@ def main():
                         comp = dict(status="PRESENCE_UNCONFIRMED", count=0, median=None, listings=[],
                                     url=ebay_sold_url(query, "parts"), error="Packaging or unclear presence; do not value as device",
                                     http_status=None)
+                    elif presence == "device_visible" and str(item.get("identification_confidence", "low")).lower() != "high":
+                        comp = dict(status="MODEL_REVIEW", count=0, median=None, listings=[], url=ebay_sold_url(query, condition), error="Model confidence not high; pricing skipped")
                     else:
                         comp = sold_comps(query, settings.min_sold_comps, condition)
                     evidence.append({"Auction": lot["auction"], "Lot": num, "Item": item.get("name", ""),
                                      "Identification confidence": item.get("identification_confidence", "low"),
-                                     "Query": query, "Comp status": comp["status"], "Count": comp["count"],
+                                     "Query": comp.get("query", query), "Working median (£)": comp.get("working_median") or "", "Working evidence JSON": json.dumps(comp.get("working_listings", []), ensure_ascii=False), "Comp status": comp["status"], "Count": comp["count"],
                                      "Median (£)": comp["median"] or "", "Search URL": comp["url"],
                                      "Evidence listings JSON": json.dumps(comp["listings"], ensure_ascii=False),
                                      "Presence": presence, "Condition basis": condition,
@@ -758,7 +773,7 @@ def main():
                  "Photos read", "Photos discovered", "Sold-comp subtotal (£)", "Provisional max hammer (£)",
                  "Bid status", "Pricing", "Link", "Category", "Priority"])
     write_csv(output / "pricing_evidence.csv", evidence, ["Auction", "Lot", "Item", "Identification confidence",
-               "Query", "Comp status", "Count", "Median (£)", "Search URL", "Evidence listings JSON",
+               "Query", "Comp status", "Count", "Median (£)", "Working median (£)", "Working evidence JSON", "Search URL", "Evidence listings JSON",
                "Presence", "Condition basis", "HTTP status", "Error", "Used comparison URL"])
     (output / "scan_summary.json").write_text(json.dumps({"catalogues": summaries, "audited_lots": len(audit),
                                                            "shortlisted_lots": len(shortlist), "sample_lots_requested": args.sample_lots,
