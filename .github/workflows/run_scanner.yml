@@ -1,38 +1,77 @@
+
 name: Run Auction Scanner
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Catalogue audit or controlled Gemini sample'
+        description: 'Select scanning mode'
         type: choice
         required: true
         default: catalogue
         options:
           - catalogue
           - sample20
+          - specific_lots
+          - pricing_test
+          - full_scan
+      lots:
+        description: 'Lot numbers for specific_lots mode'
+        type: string
+        required: false
+        default: '175'
+      pricing_query:
+        description: 'Item to search for on eBay UK'
+        type: string
+        required: false
+        default: 'Canon IXUS 105'
   schedule:
     - cron: '0 8 * * *'
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Install dependencies
         run: pip install -r requirements_auction_scanner.txt
-      - name: Catalogue audit (scheduled or manually selected)
-        if: github.event_name == 'schedule' || inputs.mode != 'sample20'
+
+      - name: Catalogue audit
+        if: github.event_name == 'schedule' || inputs.mode == 'catalogue'
         run: python -u scanner.py --catalogue-only
-      - name: Gemini sample of 20 lots (manual only)
-        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'sample20'
+
+      - name: Gemini sample of 20 lots
+        if: inputs.mode == 'sample20'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python -u scanner.py --sample-lots 20
+
+      - name: Inspect specific lots
+        if: inputs.mode == 'specific_lots'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LOT_NUMBERS: ${{ inputs.lots }}
+        run: python -u scanner.py --lots "$LOT_NUMBERS"
+
+      - name: eBay UK sold pricing test
+        if: inputs.mode == 'pricing_test'
+        env:
+          PRICING_QUERY: ${{ inputs.pricing_query }}
+        run: python -u scanner.py --pricing-test "$PRICING_QUERY"
+
+      - name: Full catalogue and image scan
+        if: inputs.mode == 'full_scan'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -u scanner.py
+
       - name: Upload audit and shortlist
         if: always()
         uses: actions/upload-artifact@v4
