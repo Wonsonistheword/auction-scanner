@@ -24,7 +24,7 @@ on:
         description: 'Item to search for on eBay UK'
         type: string
         required: false
-        default: 'Canon IXUS 105'
+        default: 
 
   schedule:
     - cron: '0 8 * * *'
@@ -32,7 +32,7 @@ on:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
 
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
